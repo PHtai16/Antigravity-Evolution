@@ -1,0 +1,14 @@
+{
+  "name": "antigravity-evolution",
+  "displayName": "Antigravity Evolution",
+  "version": "2.3.0",
+  "description": "Autonomous multi-agent orchestration, causal recovery learning, failure intelligence, ENG-TEST-001 test-first governance, and human approval gates.",
+  "author": "PHtai16",
+  "homepage": "https://github.com/PHtai16/Antigravity-Evolution",
+  "repository": "https://github.com/PHtai16/Antigravity-Evolution",
+  "suggestedPrompts": [
+    "Orchestrate a multi-agent plan, implementation, and independent QA review for this task",
+    "Audit my recent workflow performance, failure patterns, and draft skills",
+    "Search verified knowledge and run an ENG-TEST-001 test-first check"
+  ]
+}

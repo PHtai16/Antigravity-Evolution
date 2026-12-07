@@ -1,0 +1,390 @@
+"""Management CLI for Antigravity Evolution knowledge store, routing, usage, and batch learning."""
+
+import argparse
+import json
+import logging
+from pathlib import Path
+import sys
+import uuid
+
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
+from engine.agent_factory import save_verified_team_blueprint  # noqa: E402
+from engine.governor import UsageGovernor  # noqa: E402
+from engine.models import (  # noqa: E402
+    CauseCertainty,
+    KnowledgeCategory,
+    KnowledgeItem,
+    KnowledgeStatus,
+    ModelTier,
+    SessionState,
+    SkillLifecycleStatus,
+    VerificationLevel,
+)
+from engine.routing import evaluate_routing_feedback, plan_adaptive_execution, route_agent_task  # noqa: E402
+from engine.runtime_coordinator import get_runtime_capabilities  # noqa: E402
+from engine.skill_factory import (  # noqa: E402
+    build_default_skill_spec,
+    create_skill_draft,
+    detect_skill_gap,
+    promote_skill,
+    rollback_skill,
+    validate_skill_draft,
+)
+from engine.store import EvolutionStore  # noqa: E402
+from engine.transcript_analyzer import (  # noqa: E402
+    analyze_and_record,
+    backfill_causal_lessons,
+    batch_learn,
+)
+from engine.verifier import verify_completion  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct argument parser for evolution management commands."""
+    parser = argparse.ArgumentParser(description="Antigravity Evolution Store CLI")
+    parser.add_argument("--store-dir", type=Path, default=None, help="Override storage root directory")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_query = sub.add_parser("query", help="Search stored knowledge and failure warnings")
+    p_query.add_argument("keywords", nargs="?", default="")
+    p_query.add_argument("--limit", type=int, default=5)
+    p_query.add_argument("--include-unverified", action="store_true")
+
+    p_add = sub.add_parser("add", help="Add a new knowledge item")
+    p_add.add_argument("--id", dest="item_id", default="")
+    p_add.add_argument("--title", required=True)
+    p_add.add_argument("--category", choices=[c.value for c in KnowledgeCategory], default="technical")
+    p_add.add_argument("--summary", required=True)
+    p_add.add_argument("--content", required=True)
+    p_add.add_argument("--tags", default="")
+    p_add.add_argument("--tech", default="")
+
+    p_verify = sub.add_parser("verify", help="Promote an item to VERIFIED with evidence")
+    p_verify.add_argument("item_id")
+    p_verify.add_argument("--evidence", required=True)
+    p_verify.add_argument("--certainty", choices=["confirmed", "probable"], default="confirmed")
+
+    p_inv = sub.add_parser("invalidate", help="Mark an item INVALID or DEPRECATED")
+    p_inv.add_argument("item_id")
+    p_inv.add_argument("--reason", required=True)
+    p_inv.add_argument("--status", choices=["INVALID", "DEPRECATED", "SUPERSEDED"], default="INVALID")
+
+    p_rb = sub.add_parser("rollback", help="Rollback an item to a previous version")
+    p_rb.add_argument("item_id")
+    p_rb.add_argument("--version", type=int, required=True)
+    p_rb.add_argument("--reason", default="Manual rollback")
+
+    p_skill = sub.add_parser("draft-skill", help="Generate a draft SKILL.md from an item")
+    p_skill.add_argument("item_id")
+    p_skill.add_argument("--name", default=None)
+
+    p_learn = sub.add_parser("learn", help="Analyze a transcript JSONL file")
+    p_learn.add_argument("--transcript", type=Path, required=True)
+    p_learn.add_argument("--conversation-id", default="manual")
+    p_learn.add_argument("--objective", default="")
+
+    p_batch = sub.add_parser("batch-learn", help="Run local zero-AI batch learning over queued events")
+    p_batch.add_argument("--min-events", type=int, default=3)
+    p_batch.add_argument("--force", action="store_true")
+
+    p_route = sub.add_parser("route", help="Evaluate capability-aware model routing for a task")
+    p_route.add_argument("--role", required=True)
+    p_route.add_argument("--task", required=True)
+    p_route.add_argument("--model", choices=[m.value for m in ModelTier], default=None)
+
+    p_reset = sub.add_parser("reset-session", help="Reset budget/circuit-breaker guard state for a session")
+    p_reset.add_argument("conversation_id")
+
+    sub.add_parser("check-staleness", help="Flag and deprecate stale knowledge items")
+    sub.add_parser("usage-report", help="Show honest AI usage, token, and efficiency telemetry")
+    sub.add_parser("agent-stats", help="Show aggregated agent performance statistics")
+    sub.add_parser("proposals", help="List workflow improvement proposals")
+    sub.add_parser("maintain", help="Run deduplication and health maintenance checks")
+
+    p_plan = sub.add_parser("plan", help="Run Adaptive Router + Agent Architecture Factory")
+    p_plan.add_argument("--task", required=True)
+    p_plan.add_argument("--files", nargs="*", default=[])
+    p_plan.add_argument("--conversation-id", default="")
+
+    p_bp = sub.add_parser("blueprints", help="List or save verified reusable team blueprints")
+    p_bp.add_argument("--domain", default="")
+    p_bp.add_argument("--save-from-task", default="")
+    p_bp.add_argument("--name", default="")
+    p_bp.add_argument("--evidence", default="")
+
+    p_sgap = sub.add_parser("skill-gap", help="Check whether a task warrants creating a new skill")
+    p_sgap.add_argument("--task", required=True)
+    p_sgap.add_argument("--domain", default="general")
+    p_sgap.add_argument("--occurrences", type=int, default=1)
+
+    p_screate = sub.add_parser("skill-create", help="Create a 12-section draft skill")
+    p_screate.add_argument("--name", required=True)
+    p_screate.add_argument("--purpose", required=True)
+    p_screate.add_argument("--domain", default="general")
+    p_screate.add_argument("--procedure", required=True, help="Semicolon-separated steps")
+    p_screate.add_argument("--tests", required=True, help="Semicolon-separated test cases")
+
+    p_stest = sub.add_parser("skill-test", help="Record independent test results for a draft skill")
+    p_stest.add_argument("skill_id")
+    p_stest.add_argument("--cases", required=True, help="Semicolon-separated passed test descriptions")
+    p_stest.add_argument("--benefit", required=True)
+
+    p_spromote = sub.add_parser("skill-promote", help="Promote a tested skill to VERIFIED or DEPLOYED")
+    p_spromote.add_argument("skill_id")
+    p_spromote.add_argument("--status", choices=["VERIFIED", "DEPLOYED"], default="VERIFIED")
+    p_spromote.add_argument("--evidence", default="")
+
+    p_srb = sub.add_parser("skill-rollback", help="Rollback a skill to an earlier version")
+    p_srb.add_argument("skill_id")
+    p_srb.add_argument("--version", type=int, required=True)
+    p_srb.add_argument("--reason", default="Manual skill rollback")
+
+    p_ver = sub.add_parser("verify-gate", help="Run Verification Engine Completion Gate")
+    p_ver.add_argument("--conversation-id", default="manual")
+    p_ver.add_argument("--domain", default="code")
+    p_ver.add_argument("--evidence-json", required=True)
+    p_ver.add_argument("--level", choices=[v.value for v in VerificationLevel], default="OFFLINE_VERIFIED")
+
+    p_cost = sub.add_parser("cost-report", help="Show phase/agent/model/skill Cost Intelligence")
+    p_cost.add_argument("--conversation-id", default="")
+
+    p_app = sub.add_parser("approve-proposal", help="Mark an improvement proposal approved")
+    p_app.add_argument("proposal_id")
+    p_app.add_argument("--note", default="")
+    p_app.add_argument("--actor", default="human")
+
+    p_rej = sub.add_parser("reject-proposal", help="Mark an improvement proposal rejected")
+    p_rej.add_argument("proposal_id")
+    p_rej.add_argument("--note", default="")
+    p_rej.add_argument("--actor", default="human")
+
+    p_bk = sub.add_parser("backup", help="Create a WAL-safe backup of evolution-store")
+    p_bk.add_argument("--dest", type=Path, required=True)
+
+    p_rv = sub.add_parser("restore-verify", help="Verify backup integrity and schema consistency")
+    p_rv.add_argument("--backup-dir", type=Path, required=True)
+
+    p_bprb = sub.add_parser("blueprint-rollback", help="Rollback a team blueprint version")
+    p_bprb.add_argument("blueprint_id")
+    p_bprb.add_argument("--version", type=int, required=True)
+    p_bprb.add_argument("--reason", default="Manual blueprint rollback")
+
+    sub.add_parser("routing-feedback", help="Inspect recurring routing inefficiencies")
+    sub.add_parser("runtime-capabilities", help="Report native vs hook vs plugin vs unsupported runtime features")
+    sub.add_parser("schema-version", help="Print current SQLite schema user_version")
+
+    p_prune = sub.add_parser(
+        "prune-noise",
+        help="Remove legacy generic/ephemeral failure noise and optionally backfill causal lessons",
+    )
+    p_prune.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Scan recent brain transcripts to backfill verified causal recovery lessons",
+    )
+    p_prune.add_argument(
+        "--brain-dir",
+        type=Path,
+        default=Path.home() / ".gemini" / "antigravity" / "brain",
+        help="Path to Antigravity brain directory for optional backfill",
+    )
+    p_prune.add_argument("--max-transcripts", type=int, default=30)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Execute CLI subcommand and emit JSON output to stdout."""
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    args = build_parser().parse_args(argv)
+    store = EvolutionStore(root_dir=args.store_dir)
+
+    match args.command:
+        case "query":
+            items = store.query_knowledge(
+                keywords=args.keywords,
+                include_unverified=args.include_unverified,
+                limit=args.limit,
+            )
+            failures = store.query_failures(keywords=args.keywords, limit=args.limit)
+            out = {
+                "knowledge": [i.model_dump() for i in items],
+                "failures": [f.model_dump() for f in failures],
+            }
+        case "add":
+            item_id = args.item_id or f"know-{uuid.uuid4().hex[:8]}"
+            item = KnowledgeItem(
+                item_id=item_id,
+                title=args.title,
+                category=KnowledgeCategory(args.category),
+                status=KnowledgeStatus.UNDER_REVIEW,
+                summary=args.summary,
+                content=args.content,
+                tags=[t.strip() for t in args.tags.split(",") if t.strip()],
+                tech_context=[t.strip() for t in args.tech.split(",") if t.strip()],
+            )
+            saved = store.upsert_knowledge(item, change_description="Added via CLI", reason="Manual capture")
+            out = saved.model_dump()
+        case "verify":
+            updated = store.verify_knowledge(
+                args.item_id,
+                evidence=args.evidence,
+                certainty=CauseCertainty(args.certainty),
+            )
+            out = updated.model_dump()
+        case "invalidate":
+            updated = store.invalidate_knowledge(
+                args.item_id,
+                reason=args.reason,
+                target_status=KnowledgeStatus(args.status),
+            )
+            out = updated.model_dump()
+        case "rollback":
+            rolled = store.rollback_knowledge(args.item_id, target_version=args.version, reason=args.reason)
+            out = rolled.model_dump()
+        case "draft-skill":
+            path = store.generate_draft_skill(args.item_id, skill_name=args.name)
+            out = {"draft_skill_path": str(path)}
+        case "learn":
+            out = analyze_and_record(
+                store=store,
+                transcript_path=args.transcript,
+                conversation_id=args.conversation_id,
+                objective=args.objective,
+            )
+        case "batch-learn":
+            out = batch_learn(
+                store=store, min_events=args.min_events, force=args.force
+            ).model_dump()
+        case "route":
+            req = ModelTier(args.model) if args.model else None
+            out = route_agent_task(
+                role=args.role,
+                task_description=args.task,
+                requested_model=req,
+            ).model_dump()
+        case "reset-session":
+            fresh = store.save_session_state(SessionState(conversation_id=args.conversation_id))
+            out = fresh.model_dump()
+        case "check-staleness":
+            out = {"deprecated_ids": store.refresh_staleness()}
+        case "usage-report":
+            out = UsageGovernor(store=store).generate_usage_report().model_dump()
+        case "agent-stats":
+            out = {"agents": store.get_agent_stats()}
+        case "proposals":
+            out = {"proposals": [p.model_dump() for p in store.list_proposals()]}
+        case "maintain":
+            out = store.run_maintenance().model_dump()
+        case "plan":
+            active = store.get_session_state(args.conversation_id).active_subagents if args.conversation_id else {}
+            out = plan_adaptive_execution(
+                args.task,
+                store=store,
+                active_sessions=active,
+                workspace_files=args.files,
+            ).model_dump()
+        case "blueprints":
+            if args.save_from_task:
+                plan = plan_adaptive_execution(args.save_from_task, store=store)
+                bp = save_verified_team_blueprint(
+                    store=store,
+                    name=args.name or "Verified Team Blueprint",
+                    plan=plan,
+                    evidence=args.evidence,
+                )
+                out = bp.model_dump()
+            else:
+                bps = store.find_team_blueprints(domain=args.domain, verified_only=False)
+                out = {"blueprints": [b.model_dump() for b in bps]}
+        case "skill-gap":
+            out = detect_skill_gap(
+                task_description=args.task,
+                domain=args.domain,
+                store=store,
+                occurrence_count=args.occurrences,
+            ).model_dump()
+        case "skill-create":
+            steps = [s.strip() for s in args.procedure.split(";") if s.strip()]
+            tests = [t.strip() for t in args.tests.split(";") if t.strip()]
+            spec = build_default_skill_spec(
+                name=args.name,
+                purpose=args.purpose,
+                domain=args.domain,
+                procedure=steps,
+                test_cases=tests,
+            )
+            out = create_skill_draft(store, spec).model_dump()
+        case "skill-test":
+            cases = [(f"case-{idx + 1}", True, c.strip()) for idx, c in enumerate(args.cases.split(";")) if c.strip()]
+            out = validate_skill_draft(store, args.skill_id, test_results=cases, cost_benefit_note=args.benefit).model_dump()
+        case "skill-promote":
+            out = promote_skill(
+                store,
+                args.skill_id,
+                target_status=SkillLifecycleStatus(args.status),
+                evidence=args.evidence,
+            ).model_dump()
+        case "skill-rollback":
+            out = rollback_skill(
+                store,
+                args.skill_id,
+                target_version=args.version,
+                reason=args.reason,
+            ).model_dump()
+        case "verify-gate":
+            raw_ev = json.loads(args.evidence_json)
+            parsed_ev = {
+                str(k): (bool(v[0]), str(v[1]))
+                for k, v in raw_ev.items()
+            }
+            out = verify_completion(
+                store=store,
+                conversation_id=args.conversation_id,
+                domain=args.domain,
+                observed_evidence=parsed_ev,
+                verification_level=VerificationLevel(args.level),
+            ).model_dump()
+        case "cost-report":
+            out = UsageGovernor(store=store).generate_cost_report(conversation_id=args.conversation_id)
+        case "approve-proposal":
+            out = store.update_proposal_status(args.proposal_id, "approved", note=args.note, actor=args.actor).model_dump()
+        case "reject-proposal":
+            out = store.update_proposal_status(args.proposal_id, "rejected", note=args.note, actor=args.actor).model_dump()
+        case "backup":
+            dest = store.backup_store(args.dest)
+            out = {"backup_dir": str(dest), "verified": store.verify_backup(dest)}
+        case "restore-verify":
+            out = store.verify_backup(args.backup_dir)
+        case "blueprint-rollback":
+            out = store.rollback_team_blueprint(
+                args.blueprint_id, target_version=args.version, reason=args.reason
+            ).model_dump()
+        case "routing-feedback":
+            out = evaluate_routing_feedback(store)
+        case "runtime-capabilities":
+            out = get_runtime_capabilities()
+        case "schema-version":
+            out = {"schema_version": store.get_schema_version()}
+        case "prune-noise":
+            pruned = store.prune_noisy_failures()
+            if args.backfill:
+                backfilled = backfill_causal_lessons(
+                    store=store,
+                    brain_dir=args.brain_dir,
+                    max_transcripts=args.max_transcripts,
+                )
+                out = {**pruned, **backfilled}
+            else:
+                out = pruned
+        case _:
+            out = {}
+
+    sys.stdout.write(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

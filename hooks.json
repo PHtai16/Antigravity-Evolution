@@ -1,0 +1,42 @@
+{
+  "evolution-lifecycle": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -X utf8 engine/hooks_runner.py session-start",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|invoke_subagent|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -S -X utf8 engine/hooks_runner.py pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -S -X utf8 engine/hooks_runner.py post-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -X utf8 engine/hooks_runner.py stop",
+        "timeout": 10
+      }
+    ]
+  }
+}
