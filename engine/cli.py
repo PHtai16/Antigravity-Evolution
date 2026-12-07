@@ -192,6 +192,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to Antigravity brain directory for optional backfill",
     )
     p_prune.add_argument("--max-transcripts", type=int, default=30)
+    p_prune.add_argument(
+        "--consolidate",
+        action="store_true",
+        help="Clear pre-v2.4 unnormalized causal duplicates and boilerplate proposals before backfill",
+    )
     return parser
 
 
@@ -370,15 +375,26 @@ def main(argv: list[str] | None = None) -> int:
             out = {"schema_version": store.get_schema_version()}
         case "prune-noise":
             pruned = store.prune_noisy_failures()
+            consolidated = (
+                store.consolidate_for_v24_upgrade() if args.consolidate else {}
+            )
             if args.backfill:
+                from engine.skill_factory import auto_crystallize_skill_drafts
+
                 backfilled = backfill_causal_lessons(
                     store=store,
                     brain_dir=args.brain_dir,
                     max_transcripts=args.max_transcripts,
                 )
-                out = {**pruned, **backfilled}
+                drafts = auto_crystallize_skill_drafts(store)
+                out = {
+                    **pruned,
+                    **consolidated,
+                    **backfilled,
+                    "auto_draft_skills_created": len(drafts),
+                }
             else:
-                out = pruned
+                out = {**pruned, **consolidated}
         case _:
             out = {}
 

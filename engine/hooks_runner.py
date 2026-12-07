@@ -10,29 +10,25 @@ if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
 from engine.guards_core import (  # noqa: E402
+    compute_prompt_fingerprint,
+    pop_last_error_flag,
+    read_prompt_fingerprint,
     try_post_tool_use_fast,
     try_pre_invocation_fast,
     try_pre_tool_use_fast,
+    write_last_error_flag,
+    write_prompt_fingerprint,
 )
 
 
-def handle_session_start(hook_input: Any, store: Any) -> dict[str, Any]:
-    """Inject bounded, fresh VERIFIED context and skip overhead on Fast Path queries.
-
-    Args:
-        hook_input: Parsed SessionStart stdin payload.
-        store: EvolutionStore instance.
-
-    Returns:
-        Hook response dict matching Antigravity SessionStart contract.
-    """
+def _inject_verified_context_for_query(
+    hook_input: Any,
+    store: Any,
+    query_text: str,
+) -> dict[str, Any]:
+    """Build bounded VERIFIED context and multi-agent routing hint for a prompt query."""
     from engine.models import ExecutionPath
     from engine.routing import build_context_pack, plan_adaptive_execution
-
-    workspace_terms = " ".join(Path(p).name for p in hook_input.workspacePaths if p)
-    query_text = f"{workspace_terms} {hook_input.lastUserInput}".strip()
-    if not query_text:
-        return {}
 
     plan = plan_adaptive_execution(
         hook_input.lastUserInput or query_text,
@@ -89,11 +85,74 @@ def handle_session_start(hook_input: Any, store: Any) -> dict[str, Any]:
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(msg_parts)}}]}
 
 
+def handle_session_start(hook_input: Any, store: Any) -> dict[str, Any]:
+    """Inject bounded, fresh VERIFIED context and skip overhead on Fast Path queries.
+
+    Args:
+        hook_input: Parsed SessionStart stdin payload.
+        store: EvolutionStore instance.
+
+    Returns:
+        Hook response dict matching Antigravity SessionStart contract.
+    """
+    workspace_terms = " ".join(Path(p).name for p in hook_input.workspacePaths if p)
+    raw_prompt = (hook_input.lastUserInput or "").strip()
+    if raw_prompt:
+        write_prompt_fingerprint(
+            store.root_dir,
+            hook_input.conversationId or "default",
+            raw_prompt,
+        )
+    query_text = f"{workspace_terms} {raw_prompt}".strip()
+    if not query_text:
+        return {}
+    return _inject_verified_context_for_query(hook_input, store, query_text)
+
+
 def handle_pre_invocation(hook_input: Any, store: Any) -> dict[str, Any]:
-    """Check circuit breaker and per-turn invocation budget before calling the model."""
+    """Check circuit breaker, inject one-shot JIT error recovery, or recall on new prompt."""
     from engine.governor import UsageGovernor
 
-    return UsageGovernor(store=store).evaluate_pre_invocation(hook_input)
+    gov_out = UsageGovernor(store=store).evaluate_pre_invocation(hook_input)
+    if gov_out.get("terminationBehavior") == "terminate":
+        return gov_out
+
+    cid = hook_input.conversationId or "default"
+    raw_prompt = (hook_input.lastUserInput or "").strip()
+
+    # 1. One-shot Just-In-Time Error Recall immediately after a failed tool execution
+    last_err = pop_last_error_flag(store.root_dir, cid)
+    if last_err is not None:
+        if raw_prompt and not read_prompt_fingerprint(store.root_dir, cid):
+            write_prompt_fingerprint(store.root_dir, cid, raw_prompt)
+        err_query = f"{last_err.get('tool', '')} {last_err.get('error', '')}".strip()
+        matches = store.query_knowledge(
+            keywords=err_query,
+            include_unverified=False,
+            limit=2,
+            increment_usage=True,
+        )
+        if matches:
+            reused_ids = [m.item_id for m in matches]
+            if hook_input.conversationId:
+                state = store.get_session_state(hook_input.conversationId)
+                state.knowledge_reused_ids = sorted(set(state.knowledge_reused_ids + reused_ids))
+                store.save_session_state(state)
+            lines = ["[Antigravity Evolution JIT Recovery] Verified fix for recent tool error:"]
+            for m in matches:
+                lines.append(f"- {m.title}: {m.summary[:220]}")
+            return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
+
+    # 2. Once-per-user-prompt context recall (covers workspaceless chats & topic shifts)
+    if raw_prompt:
+        fp = compute_prompt_fingerprint(raw_prompt)
+        if read_prompt_fingerprint(store.root_dir, cid) != fp:
+            write_prompt_fingerprint(store.root_dir, cid, raw_prompt)
+            workspace_terms = " ".join(Path(p).name for p in hook_input.workspacePaths if p)
+            query_text = f"{workspace_terms} {raw_prompt}".strip()
+            return _inject_verified_context_for_query(hook_input, store, query_text)
+
+    return gov_out
 
 
 def handle_pre_tool_use(
@@ -132,6 +191,12 @@ def handle_post_tool_use(hook_input: Any, store: Any) -> dict[str, Any]:
         name = hook_input.toolCall.name
         args = hook_input.toolCall.args
         if hook_input.error:
+            write_last_error_flag(
+                store.root_dir,
+                hook_input.conversationId or "default",
+                name,
+                hook_input.error,
+            )
             store.enqueue_learning_event(
                 conversation_id=hook_input.conversationId or "unknown",
                 event_type="tool_failed",
@@ -174,6 +239,12 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     cid = hook_input.conversationId or "unknown"
     if hook_input.conversationId:
         state = store.get_session_state(hook_input.conversationId)
+        if state.knowledge_reused_ids:
+            final_err = str(steps[-1].get("status", "")).upper() == "ERROR"
+            if info["error_count"] == 0 and not final_err:
+                store.record_lesson_outcomes(state.knowledge_reused_ids, succeeded=True)
+            elif final_err or state.consecutive_errors >= 2:
+                store.record_lesson_outcomes(state.knowledge_reused_ids, succeeded=False)
         if (
             state.execution_path == ExecutionPath.FAST_PATH.value
             and not info["errors"]

@@ -71,6 +71,31 @@ _PWSH_TRACE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _SENDER_RE = re.compile(r"\bsender=([A-Za-z0-9-]+)")
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_TIMESTAMP_RE = re.compile(
+    r"(?:\d{4}-\d{2}-\d{2}[tT_ ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[zZ]|[+-]\d{2}:\d{2})?"
+    r"|\b20\d{6}[-_]\d{6}\b|\b20\d{6}\b)"
+)
+_USER_HOME_RE = re.compile(
+    r"(?:[a-zA-Z]:)?/(?:users|home)/[a-zA-Z0-9_.-]+",
+    re.IGNORECASE,
+)
+_LINE_NUM_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
+_EPHEMERAL_PATH_RE = re.compile(
+    r"(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[\\/](?:scratch|tmp|temp|pytest-\d+)[\\/])",
+    re.IGNORECASE,
+)
+_ERROR_SIGNAL_LINE_RE = re.compile(
+    r"(?:\b(?:[A-Za-z0-9_.]*(?:Error|Exception)|Traceback|FATAL|CRITICAL|"
+    r"ParserError|ParameterBindingException)\b|\berror:\s|"
+    r"is not recognized as the name of|cannot find|cannot remove|"
+    r"access is denied|permission denied|syntax error|no such column|no such table)",
+    re.IGNORECASE,
+)
 
 
 def validate_evolution_safety(
@@ -131,6 +156,27 @@ def is_ephemeral_tool_noise(error_text: str) -> bool:
     return bool(_EPHEMERAL_NOISE_RE.search(cleaned))
 
 
+def normalize_causal_pattern(text: str) -> str:
+    """Normalize variable paths, UUIDs, timestamps, and line numbers for causal deduplication.
+
+    Args:
+        text: Raw command, file path, or error symptom text.
+
+    Returns:
+        Canonical lowercase signature string where session-specific tokens are templated.
+    """
+    if not text:
+        return ""
+    norm = text.replace("\\\\", "/").replace("\\/", "/").replace("\\", "/")
+    norm = _UUID_RE.sub("<uuid>", norm)
+    norm = _TIMESTAMP_RE.sub("<ts>", norm)
+    norm = _USER_HOME_RE.sub("<home>", norm)
+    norm = _LINE_NUM_RE.sub("line <line>", norm)
+    norm = re.sub(r"pytest-\d+", "pytest-<n>", norm, flags=re.IGNORECASE)
+    norm = re.sub(r"\s+", " ", norm).strip().lower()
+    return norm
+
+
 def parse_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
     """Read a JSONL transcript file, skipping blank or malformed lines safely.
 
@@ -185,7 +231,7 @@ def _load_full_steps(
 
 
 def _extract_nonzero_command_error(content: str) -> str | None:
-    """Extract concise stderr/diagnostic text when a run_command step exited non-zero."""
+    """Extract concise tail stderr/diagnostic text when a run_command step exited non-zero."""
     match = _NONZERO_EXIT_RE.search(content)
     if match is None:
         return None
@@ -193,17 +239,31 @@ def _extract_nonzero_command_error(content: str) -> str | None:
     marker = "Command output:"
     pos = content.find(marker)
     body = content[pos + len(marker) :].strip() if pos >= 0 else ""
-    meaningful_lines: list[str] = []
+    all_lines: list[str] = []
     for raw_line in body.splitlines():
         line = raw_line.strip()
         if not line or _PWSH_TRACE_LINE_RE.match(line):
             continue
-        meaningful_lines.append(line)
-        if len(" ".join(meaningful_lines)) >= 200:
-            break
-    if not meaningful_lines:
+        all_lines.append(line)
+    if not all_lines:
         return f"Command exited with code {exit_code}"
-    joined = " ".join(meaningful_lines)[:220]
+
+    # Scan bottom-up for explicit diagnostic error lines so leading stdout banners are skipped
+    signal_indices = [
+        idx for idx, ln in enumerate(all_lines) if _ERROR_SIGNAL_LINE_RE.search(ln)
+    ]
+    if signal_indices:
+        last_sig = signal_indices[-1]
+        start_sig = max(0, last_sig - 1) if last_sig in signal_indices else last_sig
+        selected = [
+            ln
+            for idx, ln in enumerate(all_lines[start_sig : last_sig + 1], start=start_sig)
+            if idx == last_sig or _ERROR_SIGNAL_LINE_RE.search(ln) or ln.startswith("File ")
+        ]
+    else:
+        selected = all_lines[-3:]
+
+    joined = " ".join(selected)[:220]
     return f"Exit {exit_code}: {joined}"
 
 
@@ -383,6 +443,12 @@ def extract_causal_recoveries(
         failed_action = _summarize_tool_action(tc)
         if not tool_name or not failed_action:
             continue
+        if (
+            tool_name == "read_file"
+            and "file does not exist" in symptom.lower()
+            and _EPHEMERAL_PATH_RE.search(failed_action)
+        ):
+            continue
         # Skip normal TDD red-phase test runs (`pytest` assertion failures) unless command invocation itself broke
         if (
             tool_name == "run_command"
@@ -412,7 +478,9 @@ def extract_causal_recoveries(
             ):
                 continue
 
-            sig = f"{tool_name}::{failed_action[:80].lower()}::{symptom[:80].lower()}"
+            norm_action = normalize_causal_pattern(failed_action)[:120]
+            norm_symptom = normalize_causal_pattern(symptom)[:120]
+            sig = f"{tool_name}::{norm_action}::{norm_symptom}"
             lesson_id = f"know-causal-{hashlib.sha256(sig.encode('utf-8')).hexdigest()[:12]}"
             if lesson_id in seen_ids:
                 break
@@ -1175,6 +1243,10 @@ def batch_learn(
             elif rec_id.startswith("prop-"):
                 proposals += 1
 
+    from engine.skill_factory import auto_crystallize_skill_drafts
+
+    new_drafts = auto_crystallize_skill_drafts(store)
+    proposals += len(new_drafts)
     stale_deprecated = len(store.refresh_staleness())
     store.mark_events_processed(processed_ids)
 

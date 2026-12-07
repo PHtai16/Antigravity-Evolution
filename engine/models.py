@@ -89,6 +89,8 @@ class KnowledgeItem(BaseModel):
     verification_evidence: str = ""
     known_limitations: str = ""
     usage_count: int = Field(default=0, ge=0)
+    helpful_count: int = Field(default=0, ge=0)
+    ineffective_count: int = Field(default=0, ge=0)
     version: int = Field(default=1, ge=1)
     content_hash: str = ""
     source_commit: str = ""

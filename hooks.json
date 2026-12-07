@@ -7,6 +7,13 @@
         "timeout": 10
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -S -X utf8 engine/hooks_runner.py pre-invocation",
+        "timeout": 5
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "run_command|write_file|edit_file|invoke_subagent|read_file",

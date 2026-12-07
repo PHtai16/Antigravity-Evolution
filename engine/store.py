@@ -47,7 +47,7 @@ from engine.redactor import redact_data, redact_text
 logger = logging.getLogger(__name__)
 
 DEFAULT_STORE_DIR = Path.home() / ".gemini" / "antigravity" / "evolution-store"
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 _STATUS_RANK: dict[str, int] = {
     KnowledgeStatus.VERIFIED.value: 3,
@@ -86,6 +86,20 @@ def _sanitize_slug(name: str) -> str:
     """Convert arbitrary text into a lowercase hyphenated directory slug."""
     slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
     return slug or "unnamed-skill"
+
+
+def _build_fts5_or_query(keywords: str) -> str:
+    """Tokenize free-form keywords or stderr text into a safe FTS5 OR expression.
+
+    Args:
+        keywords: Raw user prompt or diagnostic error string.
+
+    Returns:
+        Quoted FTS5 OR query string, or empty string when no >=2-char tokens exist.
+    """
+    raw_tokens = re.findall(r"[A-Za-z0-9_]{2,}", keywords.lower())
+    unique_tokens = list(dict.fromkeys(raw_tokens))[:24]
+    return " OR ".join(f'"{tok}"' for tok in unique_tokens)
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -484,8 +498,52 @@ class EvolutionStore:
                     "file_hashes_json": "TEXT NOT NULL DEFAULT '{}'",
                     "ttl_hours": "INTEGER",
                     "staleness_checked_at": "TEXT",
+                    "helpful_count": "INTEGER NOT NULL DEFAULT 0",
+                    "ineffective_count": "INTEGER NOT NULL DEFAULT 0",
                 },
             )
+            conn.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+                    item_id UNINDEXED,
+                    title,
+                    summary,
+                    content,
+                    tags,
+                    tech_context
+                );
+
+                CREATE TRIGGER IF NOT EXISTS trg_knowledge_fts_ai
+                AFTER INSERT ON knowledge_items BEGIN
+                    DELETE FROM knowledge_fts WHERE item_id = new.item_id;
+                    INSERT INTO knowledge_fts (item_id, title, summary, content, tags, tech_context)
+                    VALUES (new.item_id, new.title, new.summary, new.content, new.tags_json, new.tech_context_json);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_knowledge_fts_au
+                AFTER UPDATE ON knowledge_items BEGIN
+                    DELETE FROM knowledge_fts WHERE item_id = old.item_id;
+                    INSERT INTO knowledge_fts (item_id, title, summary, content, tags, tech_context)
+                    VALUES (new.item_id, new.title, new.summary, new.content, new.tags_json, new.tech_context_json);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_knowledge_fts_ad
+                AFTER DELETE ON knowledge_items BEGIN
+                    DELETE FROM knowledge_fts WHERE item_id = old.item_id;
+                END;
+                """
+            )
+            k_count = int(conn.execute("SELECT COUNT(*) FROM knowledge_items").fetchone()[0])
+            fts_count = int(conn.execute("SELECT COUNT(*) FROM knowledge_fts").fetchone()[0])
+            if k_count != fts_count:
+                conn.execute("DELETE FROM knowledge_fts")
+                conn.execute(
+                    """
+                    INSERT INTO knowledge_fts (item_id, title, summary, content, tags, tech_context)
+                    SELECT item_id, title, summary, content, tags_json, tech_context_json
+                    FROM knowledge_items
+                    """
+                )
             self._ensure_columns(
                 conn,
                 "failure_patterns",
@@ -552,6 +610,10 @@ class EvolutionStore:
                 "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
                 (4, "Phase 2.2 approval audit, rollback audit, blueprint versions, and WAL recovery hardening", now),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (5, "Phase 2.4 FTS5 BM25 full-text index and closed-loop lesson effectiveness counters", now),
+            )
             conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
     def rollback_schema_to_v1(self) -> int:
@@ -573,6 +635,9 @@ class EvolutionStore:
             "schema_migrations",
         )
         with closing(self._connect()) as conn, conn:
+            for trg in ("trg_knowledge_fts_ai", "trg_knowledge_fts_au", "trg_knowledge_fts_ad"):
+                conn.execute(f"DROP TRIGGER IF EXISTS {trg}")
+            conn.execute("DROP TABLE IF EXISTS knowledge_fts")
             for tbl in v2_tables:
                 conn.execute(f"DROP TABLE IF EXISTS {tbl}")
             conn.execute("PRAGMA user_version = 1")
@@ -666,6 +731,8 @@ class EvolutionStore:
             verification_evidence=row["verification_evidence"],
             known_limitations=row["known_limitations"],
             usage_count=int(row["usage_count"]),
+            helpful_count=int(row["helpful_count"] or 0) if "helpful_count" in keys else 0,
+            ineffective_count=int(row["ineffective_count"] or 0) if "ineffective_count" in keys else 0,
             version=int(row["version"]),
             content_hash=row["content_hash"],
             source_commit=row["source_commit"] if "source_commit" in keys else "",
@@ -761,21 +828,27 @@ class EvolutionStore:
                 "SELECT version, created_at FROM knowledge_items WHERE item_id = ?",
                 (sanitized.item_id,),
             ).fetchone()
+            max_ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM knowledge_versions WHERE item_id = ?",
+                (sanitized.item_id,),
+            ).fetchone()
+            max_hist_ver = int(max_ver_row["max_ver"]) if max_ver_row is not None else 0
             if existing is not None:
-                sanitized.version = int(existing["version"]) + 1
+                sanitized.version = max(int(existing["version"]), max_hist_ver) + 1
                 sanitized.created_at = existing["created_at"]
             else:
-                sanitized.version = 1
+                sanitized.version = max_hist_ver + 1
             sanitized.updated_at = now
             conn.execute(
                 """
                 INSERT INTO knowledge_items (
                     item_id, title, category, status, summary, content, source,
                     tech_context_json, tags_json, confidence, certainty,
-                    verification_evidence, known_limitations, usage_count, version,
+                    verification_evidence, known_limitations, usage_count,
+                    helpful_count, ineffective_count, version,
                     content_hash, source_commit, file_hashes_json, ttl_hours,
                     staleness_checked_at, created_at, last_verified_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_id) DO UPDATE SET
                     title = excluded.title,
                     category = excluded.category,
@@ -790,6 +863,8 @@ class EvolutionStore:
                     verification_evidence = excluded.verification_evidence,
                     known_limitations = excluded.known_limitations,
                     usage_count = excluded.usage_count,
+                    helpful_count = excluded.helpful_count,
+                    ineffective_count = excluded.ineffective_count,
                     version = excluded.version,
                     content_hash = excluded.content_hash,
                     source_commit = excluded.source_commit,
@@ -814,6 +889,8 @@ class EvolutionStore:
                     sanitized.verification_evidence,
                     sanitized.known_limitations,
                     sanitized.usage_count,
+                    sanitized.helpful_count,
+                    sanitized.ineffective_count,
                     sanitized.version,
                     sanitized.content_hash,
                     sanitized.source_commit,
@@ -1087,35 +1164,55 @@ class EvolutionStore:
             else [KnowledgeStatus.VERIFIED.value]
         )
         placeholders = ",".join("?" for _ in allowed_statuses)
-        params: list[Any] = list(allowed_statuses)
-        sql = f"SELECT * FROM knowledge_items WHERE status IN ({placeholders})"
-        if category is not None:
-            sql += " AND category = ?"
-            params.append(category.value)
+        fts_expr = _build_fts5_or_query(keywords)
+        tech_token = tech_context.strip().lower()
+        scored: list[tuple[tuple[int, float, float, int], KnowledgeItem]] = []
 
         with closing(self._connect()) as conn:
-            rows = conn.execute(sql, params).fetchall()
-
-        terms = [t.lower() for t in re.split(r"[\s,;:/\\]+", keywords.strip()) if len(t) >= 2]
-        tech_token = tech_context.strip().lower()
-        scored: list[tuple[tuple[int, int, float, int], KnowledgeItem]] = []
-        for row in rows:
-            item = self._row_to_knowledge(row)
-            haystack = " ".join(
-                [item.title, item.summary, item.content, " ".join(item.tags), " ".join(item.tech_context)]
-            ).lower()
-            match_score = sum(1 for term in terms if term in haystack) if terms else 1
-            if terms and match_score == 0:
-                continue
-            if tech_token and tech_token in " ".join(item.tech_context).lower():
-                match_score += 2
-            rank_key = (
-                _STATUS_RANK.get(item.status.value, 0),
-                match_score,
-                item.confidence,
-                item.usage_count,
-            )
-            scored.append((rank_key, item))
+            if fts_expr:
+                params: list[Any] = [fts_expr, *allowed_statuses]
+                sql = (
+                    "SELECT k.*, (-bm25(knowledge_fts, 0.0, 5.0, 3.0, 1.5, 4.0, 4.0)) AS bm25_score "
+                    "FROM knowledge_fts "
+                    "JOIN knowledge_items k ON k.item_id = knowledge_fts.item_id "
+                    f"WHERE knowledge_fts MATCH ? AND k.status IN ({placeholders})"
+                )
+                if category is not None:
+                    sql += " AND k.category = ?"
+                    params.append(category.value)
+                rows = conn.execute(sql, params).fetchall()
+                for row in rows:
+                    item = self._row_to_knowledge(row)
+                    rel_score = float(row["bm25_score"] or 0.0)
+                    if tech_token and tech_token in " ".join(item.tech_context).lower():
+                        rel_score += 2.5
+                    rel_score += 0.35 * item.helpful_count - 0.60 * item.ineffective_count
+                    rank_key = (
+                        _STATUS_RANK.get(item.status.value, 0),
+                        round(rel_score, 6),
+                        item.confidence,
+                        item.usage_count,
+                    )
+                    scored.append((rank_key, item))
+            else:
+                params = list(allowed_statuses)
+                sql = f"SELECT * FROM knowledge_items WHERE status IN ({placeholders})"
+                if category is not None:
+                    sql += " AND category = ?"
+                    params.append(category.value)
+                rows = conn.execute(sql, params).fetchall()
+                for row in rows:
+                    item = self._row_to_knowledge(row)
+                    rel_score = 1.0 + 0.35 * item.helpful_count - 0.60 * item.ineffective_count
+                    if tech_token and tech_token in " ".join(item.tech_context).lower():
+                        rel_score += 2.0
+                    rank_key = (
+                        _STATUS_RANK.get(item.status.value, 0),
+                        round(rel_score, 6),
+                        item.confidence,
+                        item.usage_count,
+                    )
+                    scored.append((rank_key, item))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         selected = [item for _, item in scored[: max(1, limit)]]
@@ -1126,6 +1223,72 @@ class EvolutionStore:
                     [(item.item_id,) for item in selected],
                 )
         return selected
+
+    def record_lesson_outcomes(
+        self,
+        item_ids: list[str],
+        succeeded: bool,
+    ) -> list[KnowledgeItem]:
+        """Update helpful/ineffective counters and auto-demote repeatedly failing lessons.
+
+        Args:
+            item_ids: Knowledge item IDs injected into the session.
+            succeeded: True when the session completed without repeating errors.
+
+        Returns:
+            List of updated KnowledgeItem instances.
+        """
+        unique_ids = list(dict.fromkeys(i for i in item_ids if i))
+        updated_items: list[KnowledgeItem] = []
+        for item_id in unique_ids:
+            item = self.get_knowledge(item_id)
+            if item is None:
+                continue
+            demoted = False
+            if succeeded:
+                item.helpful_count += 1
+                item.confidence = min(0.99, round(item.confidence + 0.01, 4))
+            else:
+                item.ineffective_count += 1
+                item.confidence = max(0.20, round(item.confidence - 0.08, 4))
+                if (
+                    item.ineffective_count >= 3
+                    and item.ineffective_count > item.helpful_count
+                    and item.status == KnowledgeStatus.VERIFIED
+                ):
+                    item.status = KnowledgeStatus.UNDER_REVIEW
+                    demoted = True
+
+            if demoted:
+                saved = self.upsert_knowledge(
+                    item,
+                    change_description="Auto-demoted to UNDER_REVIEW after repeated ineffective runs",
+                    reason=(
+                        f"ineffective_count={item.ineffective_count} exceeded "
+                        f"helpful_count={item.helpful_count}"
+                    ),
+                )
+                updated_items.append(saved)
+            else:
+                now = utc_now_iso()
+                with closing(self._connect()) as conn, conn:
+                    conn.execute(
+                        """
+                        UPDATE knowledge_items
+                        SET helpful_count = ?, ineffective_count = ?, confidence = ?, updated_at = ?
+                        WHERE item_id = ?
+                        """,
+                        (
+                            item.helpful_count,
+                            item.ineffective_count,
+                            item.confidence,
+                            now,
+                            item.item_id,
+                        ),
+                    )
+                item.updated_at = now
+                updated_items.append(item)
+        return updated_items
 
     @staticmethod
     def _failure_signature(technology: str, symptoms: str) -> str:
@@ -1803,6 +1966,47 @@ class EvolutionStore:
             "remaining_failures": remaining,
         }
 
+    def consolidate_for_v24_upgrade(self) -> dict[str, int]:
+        """Remove unnormalized pre-v2.4 causal rows and legacy boilerplate proposals before re-backfill.
+
+        Returns:
+            Counts of cleared causal knowledge items and legacy boilerplate proposals.
+        """
+        boilerplate_phrases = (
+            "Enforce PreToolUse read deduplication and pre-flight validation checks.",
+            "Add pre-flight environment/schema check or verified failure entry before retrying.",
+        )
+        with closing(self._connect()) as conn, conn:
+            causal_rows = conn.execute(
+                "SELECT item_id FROM knowledge_items WHERE item_id LIKE 'know-causal-%'"
+            ).fetchall()
+            causal_ids = [str(r["item_id"]) for r in causal_rows]
+            if causal_ids:
+                conn.executemany(
+                    "DELETE FROM knowledge_items WHERE item_id = ?",
+                    [(cid,) for cid in causal_ids],
+                )
+            conn.execute(
+                """
+                DELETE FROM knowledge_versions
+                WHERE item_id LIKE 'know-causal-%'
+                  AND item_id NOT IN (SELECT item_id FROM knowledge_items)
+                """
+            )
+            prop_cur = conn.execute(
+                """
+                DELETE FROM improvement_proposals
+                WHERE status = 'proposed'
+                  AND proposed_improvement IN (?, ?)
+                """,
+                boilerplate_phrases,
+            )
+            deleted_props = int(prop_cur.rowcount or 0)
+        return {
+            "cleared_legacy_causal_items": len(causal_ids),
+            "deleted_boilerplate_proposals": deleted_props,
+        }
+
     def enqueue_learning_event(
         self,
         conversation_id: str,
@@ -2218,11 +2422,16 @@ class EvolutionStore:
                 "SELECT version, created_at FROM skill_registry WHERE skill_id = ?",
                 (sanitized.skill_id,),
             ).fetchone()
+            max_ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM skill_versions WHERE skill_id = ?",
+                (sanitized.skill_id,),
+            ).fetchone()
+            max_hist_ver = int(max_ver_row["max_ver"]) if max_ver_row is not None else 0
             if existing is not None:
-                sanitized.version = int(existing["version"]) + 1
+                sanitized.version = max(int(existing["version"]), max_hist_ver) + 1
                 sanitized.created_at = existing["created_at"]
             else:
-                sanitized.version = 1
+                sanitized.version = max_hist_ver + 1
             sanitized.updated_at = now
             snapshot_json = sanitized.model_dump_json(indent=2)
             conn.execute(

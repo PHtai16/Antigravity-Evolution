@@ -1,13 +1,15 @@
-# Antigravity Evolution (`v2.3.0`)
+# Antigravity Evolution (`v2.4.0`)
 
-Autonomous multi-agent orchestration, causal recovery learning, failure intelligence, capability-aware model routing, `ENG-TEST-001` test-first governance, and `HUMAN-APPROVAL-001` safety gates for Google Antigravity (`2.0+`).
+Autonomous multi-agent orchestration, FTS5 BM25 causal recovery learning, automatic Skill Factory crystallization, Side Pane MCP App dashboard, capability-aware model routing, `ENG-TEST-001` test-first governance, and `HUMAN-APPROVAL-001` safety gates for Google Antigravity (`2.0+`).
 
 ---
 
 ## Key Capabilities
 
-- **Low-Latency Stdlib Hook Guards (`v2.3.0`)**: `PreToolUse` and `PostToolUse` run under `python -S -X utf8` using zero-SQLite `.guard_flags` markers and stdlib-only pattern evaluation on clean tool calls, keeping safety enforcement deterministic with minimal Windows/macOS/Linux subprocess overhead.
-- **Causal Recovery Learning (`v2.3.0`)**: Extracts verified `failed command -> root error -> recovery edit/command -> passing verification` chains directly from `transcript_full.jsonl` while filtering ephemeral tool boilerplate and normal TDD red-phase `pytest` runs.
+- **Prompt-Fingerprinted & JIT Recovery Hooks (`v2.4.0`)**: `PreInvocation`, `PreToolUse`, and `PostToolUse` run under `python -S -X utf8` using zero-SQLite `.guard_flags` markers on clean intermediate steps. Context recall triggers once per new user prompt (including workspaceless chats and mid-session topic shifts), plus one-shot Just-In-Time recovery injection immediately after a failed tool execution.
+- **Normalized Causal Recovery & Auto-Crystallized Skill Drafts (`v2.4.0`)**: Templates variable paths, UUIDs, timestamps, and line numbers while extracting trailing diagnostic lines (`Traceback`, `*Error:`, `error:`), automatically crystallizing recurring multi-session causal clusters into 12-section `DRAFT` `SKILL.md` files for human review.
+- **SQLite Schema v5 with `FTS5 BM25` & Closed-Loop Scoring (`v2.4.0`)**: Ranks verified knowledge via full-text `BM25` weighting combined with closed-loop `helpful_count` / `ineffective_count` tracking at `Stop`, automatically demoting repeatedly ineffective lessons to `UNDER_REVIEW`.
+- **Native Side Pane `MCP App` Dashboard (`v2.4.0`)**: Ships `mcp_config.json` + `engine/mcp_server.py` + `engine/ui/dashboard.html` openable directly in Antigravity's Side Pane (`+ -> Evolution`) or Left Sidebar with app-only mutation tools (`0` extra tool bloat in AI model context).
 - **Adaptive Tier 0–3 Orchestration**: Routes requests dynamically across `fast_path` (`0` subagents), `single_agent`, and `multi_agent` DAG coordination patterns (`pipeline`, `fan_out_fan_in`, `expert_pool`, `producer_reviewer`, `supervisor`, `hierarchical`).
 - **Capability-Aware Model Routing & Budget Governance**: Enforces model capability floors (`flash_lite`, `flash`, `inherit`/`pro`), duplicate file-read prevention with automatic `write_file`/`edit_file` cache invalidation, circuit breakers, and non-double-counted `cost_ledger` telemetry.
 - **Mandatory Governance Gates**:
@@ -22,7 +24,8 @@ Autonomous multi-agent orchestration, causal recovery learning, failure intellig
 ```text
 antigravity-evolution/
 ├── plugin.json              # Antigravity plugin manifest
-├── hooks.json               # Lifecycle hooks (SessionStart, PreToolUse, PostToolUse, Stop)
+├── hooks.json               # Lifecycle hooks (SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop)
+├── mcp_config.json          # Native Side Pane MCP App server registration
 ├── pyproject.toml           # Python 3.10+ dependencies & pytest configuration
 ├── rules/
 │   └── AGENTS.md            # Global operating charter (Tier 0-3, ENG-TEST-001, HUMAN-APPROVAL-001)
@@ -44,6 +47,9 @@ antigravity-evolution/
 │   └── evolution-maintenance/
 └── engine/                  # Core Python 3.10+ runtime & test suite
     ├── cli.py               # Management, planning, maintenance & learning CLI
+    ├── mcp_server.py        # Stdio JSON-RPC MCP App server for Side Pane UI
+    ├── ui/
+    │   └── dashboard.html   # Self-contained dark/light MCP App dashboard
     ├── guards_core.py       # Zero-dependency stdlib safety guards & .guard_flags sync
     ├── hooks_runner.py      # Fast-path hook entrypoint
     ├── governor.py          # UsageGovernor, circuit breakers & ManagedCLIRunner
@@ -91,9 +97,9 @@ python -X utf8 engine/cli.py plan --task "Refactor authentication middleware and
 # Query verified knowledge & confirmed failure patterns
 python -X utf8 engine/cli.py query "sqlite wal windows" --limit 5
 
-# Process queued learning events & backfill causal recovery lessons
+# Process queued learning events & consolidate/backfill normalized causal lessons
 python -X utf8 engine/cli.py batch-learn --force
-python -X utf8 engine/cli.py prune-noise --backfill
+python -X utf8 engine/cli.py prune-noise --consolidate --backfill
 
 # Store health, staleness check & cost/usage reports
 python -X utf8 engine/cli.py maintain

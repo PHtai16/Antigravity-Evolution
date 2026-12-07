@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Antigravity Evolution</title>
+  <style>
+    :root {
+      --bg-primary: var(--color-background-primary, #131416);
+      --bg-secondary: var(--color-background-secondary, #1c1e22);
+      --bg-tertiary: var(--color-background-tertiary, #25282e);
+      --fg-primary: var(--color-text-primary, #eceef2);
+      --fg-secondary: var(--color-text-secondary, #9aa0ac);
+      --border-main: var(--color-border-primary, #2e323a);
+      --accent-info: var(--color-text-info, #6ab0ff);
+      --accent-ok: var(--color-text-success, #57d18c);
+      --accent-warn: var(--color-text-warning, #f2b84b);
+      --accent-err: var(--color-text-danger, #ff6e6e);
+      --font-ui: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    }
+    [data-theme="light"] {
+      --bg-primary: var(--color-background-primary, #ffffff);
+      --bg-secondary: var(--color-background-secondary, #f4f6f9);
+      --bg-tertiary: var(--color-background-tertiary, #e9edf3);
+      --fg-primary: var(--color-text-primary, #1a1d21);
+      --fg-secondary: var(--color-text-secondary, #5a6270);
+      --border-main: var(--color-border-primary, #d8dee8);
+      --accent-info: var(--color-text-info, #0b57d0);
+      --accent-ok: var(--color-text-success, #146c2e);
+      --accent-warn: var(--color-text-warning, #b06000);
+      --accent-err: var(--color-text-danger, #b3261e);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px 14px 20px;
+      background: var(--bg-primary);
+      color: var(--fg-primary);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-main);
+    }
+    .title-wrap { display: flex; align-items: center; gap: 8px; }
+    .title { font-size: 14px; font-weight: 600; margin: 0; }
+    .ver-pill {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--bg-tertiary);
+      color: var(--accent-info);
+      border: 1px solid var(--border-main);
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin: 12px 0;
+    }
+    .metric-card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-main);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .metric-val { font-size: 17px; font-weight: 700; color: var(--fg-primary); }
+    .metric-lbl { font-size: 11px; color: var(--fg-secondary); margin-top: 2px; }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-main);
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--fg-secondary);
+      font: inherit;
+      font-weight: 500;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      color: var(--accent-info);
+      border-bottom-color: var(--accent-info);
+    }
+    .toolbar {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .search-input {
+      flex: 1;
+      background: var(--bg-secondary);
+      color: var(--fg-primary);
+      border: 1px solid var(--border-main);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font: inherit;
+    }
+    .btn {
+      background: var(--bg-tertiary);
+      color: var(--fg-primary);
+      border: 1px solid var(--border-main);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn:hover { filter: brightness(1.1); }
+    .btn-danger { color: var(--accent-err); }
+    .btn-ok { color: var(--accent-ok); }
+    .card-list { display: flex; flex-direction: column; gap: 8px; }
+    .item-card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-main);
+      border-radius: 8px;
+      padding: 10px 11px;
+    }
+    .item-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .item-title { font-weight: 600; font-size: 12.5px; word-break: break-word; }
+    .item-summary {
+      color: var(--fg-secondary);
+      font-size: 12px;
+      margin: 6px 0 8px;
+      word-break: break-word;
+    }
+    .item-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--fg-secondary);
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 5px; }
+    .badge {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg-tertiary);
+      border: 1px solid var(--border-main);
+    }
+    .badge-ok { color: var(--accent-ok); }
+    .badge-warn { color: var(--accent-warn); }
+    .hidden { display: none !important; }
+    .status-bar {
+      font-size: 11px;
+      color: var(--fg-secondary);
+      margin-bottom: 8px;
+    }
+    .empty {
+      padding: 18px;
+      text-align: center;
+      color: var(--fg-secondary);
+      background: var(--bg-secondary);
+      border-radius: 8px;
+      border: 1px dashed var(--border-main);
+    }
+    pre.preview {
+      margin: 6px 0 0;
+      padding: 8px;
+      border-radius: 6px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-main);
+      font-size: 11px;
+      white-space: pre-wrap;
+      max-height: 160px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title-wrap">
+      <h1 class="title">Antigravity Evolution</h1>
+      <span id="schema-pill" class="ver-pill">v2.4 · FTS5</span>
+    </div>
+    <button id="btn-refresh" type="button" class="btn">Refresh</button>
+  </div>
+
+  <div class="metrics-grid">
+    <div class="metric-card">
+      <div id="m-verified" class="metric-val">0</div>
+      <div class="metric-lbl">Verified Rules</div>
+    </div>
+    <div class="metric-card">
+      <div id="m-reused" class="metric-val">0</div>
+      <div class="metric-lbl">Total Reuses</div>
+    </div>
+    <div class="metric-card">
+      <div id="m-drafts" class="metric-val">0</div>
+      <div class="metric-lbl">Skill Drafts</div>
+    </div>
+    <div class="metric-card">
+      <div id="m-sessions" class="metric-val">0</div>
+      <div class="metric-lbl">Sessions</div>
+    </div>
+  </div>
+
+  <div id="status-msg" class="status-bar">Ready</div>
+
+  <nav class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="lessons">Lessons (FTS5)</button>
+    <button type="button" class="tab-btn" data-tab="skills">Skills &amp; Proposals</button>
+    <button type="button" class="tab-btn" data-tab="health">Telemetry</button>
+  </nav>
+
+  <section id="panel-lessons">
+    <div class="toolbar">
+      <input id="q-input" class="search-input" type="search" placeholder="Search FTS5 BM25 (e.g. powershell, sqlite3, OperationalError)...">
+      <button id="btn-search" type="button" class="btn">Search</button>
+    </div>
+    <div id="lessons-list" class="card-list"></div>
+  </section>
+
+  <section id="panel-skills" class="hidden">
+    <div id="skills-list" class="card-list"></div>
+  </section>
+
+  <section id="panel-health" class="hidden">
+    <div id="health-list" class="card-list"></div>
+  </section>
+
+  <script>
+    (function () {
+      let rpcId = 1;
+      const pending = new Map();
+      let latestState = null;
+
+      function applyContext(ctx) {
+        if (!ctx) return;
+        if (ctx.theme === "light" || ctx.theme === "dark") {
+          document.documentElement.setAttribute("data-theme", ctx.theme);
+        }
+        const vars = ctx.styles && ctx.styles.variables;
+        if (vars && typeof vars === "object") {
+          for (const [k, v] of Object.entries(vars)) {
+            if (typeof v === "string") {
+              document.documentElement.style.setProperty(k, v);
+            }
+          }
+        }
+      }
+
+      function sendRpc(method, params) {
+        const id = rpcId++;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          window.parent.postMessage({ jsonrpc: "2.0", id, method, params: params || {} }, "*");
+        });
+      }
+
+      function sendNotification(method, params) {
+        window.parent.postMessage({ jsonrpc: "2.0", method, params: params || {} }, "*");
+      }
+
+      function setStatus(text) {
+        const el = document.getElementById("status-msg");
+        if (el) el.textContent = text;
+      }
+
+      function esc(str) {
+        const d = document.createElement("div");
+        d.textContent = str == null ? "" : String(str);
+        return d.innerHTML;
+      }
+
+      function renderAll(data) {
+        if (!data || typeof data !== "object") return;
+        latestState = data;
+        const stats = data.stats || {};
+        document.getElementById("m-verified").textContent = stats.verified_count ?? 0;
+        document.getElementById("m-reused").textContent = stats.total_reuses ?? 0;
+        document.getElementById("m-drafts").textContent = (data.skills || []).length;
+        document.getElementById("m-sessions").textContent = stats.sessions_tracked ?? 0;
+        document.getElementById("schema-pill").textContent = "v2.4 · Schema v" + (stats.schema_version ?? 5);
+
+        const lessonsEl = document.getElementById("lessons-list");
+        const items = data.knowledge || [];
+        if (!items.length) {
+          lessonsEl.innerHTML = '<div class="empty">No matching verified lessons found.</div>';
+        } else {
+          lessonsEl.innerHTML = items.map((it) => `
+            <div class="item-card">
+              <div class="item-head">
+                <div class="item-title">${esc(it.title)}</div>
+                <button type="button" class="btn btn-danger" data-retire="${esc(it.item_id)}">Retire</button>
+              </div>
+              <div class="item-summary">${esc(it.summary)}</div>
+              <div class="item-footer">
+                <div class="badges">
+                  <span class="badge badge-ok">conf ${(Number(it.confidence || 0) * 100).toFixed(0)}%</span>
+                  <span class="badge">used ${esc(it.usage_count)}</span>
+                  <span class="badge badge-ok">+${esc(it.helpful_count || 0)} helpful</span>
+                  ${it.ineffective_count ? `<span class="badge badge-warn">-${esc(it.ineffective_count)} miss</span>` : ""}
+                </div>
+                <span>${esc((it.tags || []).slice(0, 3).join(" · "))}</span>
+              </div>
+            </div>
+          `).join("");
+        }
+
+        const skillsEl = document.getElementById("skills-list");
+        const skills = data.skills || [];
+        const proposals = data.proposals || [];
+        const cards = [];
+        for (const sk of skills) {
+          cards.push(`
+            <div class="item-card">
+              <div class="item-head">
+                <div class="item-title">[Skill ${esc(sk.status)}] ${esc(sk.name)}</div>
+              </div>
+              <div class="item-summary">${esc(sk.purpose)}</div>
+              <pre class="preview">${esc((sk.procedure || []).map((p, i) => (i + 1) + ". " + p).join("\n"))}</pre>
+            </div>
+          `);
+        }
+        for (const pr of proposals) {
+          const actionable = pr.status === "proposed";
+          cards.push(`
+            <div class="item-card">
+              <div class="item-head">
+                <div class="item-title">[Proposal · ${esc(pr.status)}] ${esc(pr.title)}</div>
+                ${actionable ? `
+                  <div class="badges">
+                    <button type="button" class="btn btn-ok" data-prop="${esc(pr.proposal_id)}" data-dec="approved">Approve</button>
+                    <button type="button" class="btn btn-danger" data-prop="${esc(pr.proposal_id)}" data-dec="rejected">Reject</button>
+                  </div>
+                ` : ""}
+              </div>
+              <div class="item-summary">${esc(pr.proposed_improvement)}</div>
+            </div>
+          `);
+        }
+        skillsEl.innerHTML = cards.length ? cards.join("") : '<div class="empty">No active skill drafts or proposals.</div>';
+
+        const healthEl = document.getElementById("health-list");
+        const agents = data.agent_stats || [];
+        healthEl.innerHTML = `
+          <div class="item-card">
+            <div class="item-title">Hook &amp; Store Engine</div>
+            <div class="item-summary">
+              SQLite FTS5 BM25 ranking active · Failure patterns stored: ${esc(stats.failure_patterns_count ?? 0)} ·
+              Fast-path python -S guards active on PreInvocation, PreToolUse, PostToolUse.
+            </div>
+          </div>
+        ` + agents.map((ag) => `
+          <div class="item-card">
+            <div class="item-head">
+              <div class="item-title">${esc(ag.agent_name)}</div>
+              <span class="badge">${esc(ag.runs)} runs</span>
+            </div>
+            <div class="item-footer">
+              <span>Success rate: ${((Number(ag.success_rate || 0)) * 100).toFixed(0)}%</span>
+              <span>Lessons reused: ${esc(ag.total_knowledge_reused ?? 0)}</span>
+            </div>
+          </div>
+        `).join("");
+      }
+
+      async function callAppTool(name, args) {
+        setStatus("Updating...");
+        try {
+          const res = await sendRpc("tools/call", { name, arguments: args || {} });
+          if (res && res.structuredContent) {
+            renderAll(res.structuredContent);
+          }
+          setStatus(res && res.isError ? "Operation reported an error" : "Synced with evolution.db");
+        } catch (err) {
+          setStatus("RPC error: " + (err && err.message ? err.message : String(err)));
+        }
+      }
+
+      window.addEventListener("message", (ev) => {
+        const msg = ev.data;
+        if (!msg || msg.jsonrpc !== "2.0") return;
+        if (msg.id != null && pending.has(msg.id)) {
+          const entry = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(msg.error);
+          else entry.resolve(msg.result);
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-result") {
+          const sc = msg.params && (msg.params.structuredContent || (msg.params.result && msg.params.result.structuredContent));
+          if (sc) {
+            renderAll(sc);
+            setStatus("Loaded");
+          }
+        } else if (msg.method === "ui/notifications/host-context-changed") {
+          applyContext(msg.params);
+        }
+      });
+
+      document.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          const target = btn.getAttribute("data-tab");
+          document.getElementById("panel-lessons").classList.toggle("hidden", target !== "lessons");
+          document.getElementById("panel-skills").classList.toggle("hidden", target !== "skills");
+          document.getElementById("panel-health").classList.toggle("hidden", target !== "health");
+        });
+      });
+
+      document.getElementById("btn-search").addEventListener("click", () => {
+        const q = document.getElementById("q-input").value.trim();
+        callAppTool("evolution_app_query", { query: q, limit: 25 });
+      });
+      document.getElementById("q-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          callAppTool("evolution_app_query", { query: e.target.value.trim(), limit: 25 });
+        }
+      });
+      document.getElementById("btn-refresh").addEventListener("click", () => {
+        const q = document.getElementById("q-input").value.trim();
+        callAppTool("evolution_app_query", { query: q, limit: 25 });
+      });
+
+      document.body.addEventListener("click", (e) => {
+        const retireId = e.target && e.target.getAttribute && e.target.getAttribute("data-retire");
+        if (retireId) {
+          callAppTool("evolution_app_retire_item", {
+            item_id: retireId,
+            reason: "Retired by user from Evolution Side Pane",
+          });
+          return;
+        }
+        const propId = e.target && e.target.getAttribute && e.target.getAttribute("data-prop");
+        const dec = e.target && e.target.getAttribute && e.target.getAttribute("data-dec");
+        if (propId && dec) {
+          callAppTool("evolution_app_decide_proposal", {
+            proposal_id: propId,
+            decision: dec,
+          });
+        }
+      });
+
+      sendRpc("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "Antigravity Evolution", version: "2.4.0" },
+        appCapabilities: {},
+      }).then((initRes) => {
+        if (initRes && initRes.hostContext) applyContext(initRes.hostContext);
+        sendNotification("ui/notifications/initialized", {});
+        if (!latestState) {
+          callAppTool("evolution_app_query", { query: "", limit: 25 });
+        }
+      }).catch(() => {});
+    })();
+  </script>
+</body>
+</html>

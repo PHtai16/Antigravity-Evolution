@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -248,6 +249,83 @@ def has_guard_flag(store_dir: Path | None, cid: str, suffix: str) -> bool:
     return os.path.exists(_flag_path(store_dir, cid, suffix))
 
 
+def compute_prompt_fingerprint(prompt_text: str) -> str:
+    """Compute a compact 16-char SHA-256 fingerprint for a user prompt string.
+
+    Args:
+        prompt_text: Raw lastUserInput text from hook stdin.
+
+    Returns:
+        16-character hex digest, or empty string when prompt_text is blank.
+    """
+    cleaned = prompt_text.strip()
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+def read_prompt_fingerprint(store_dir: Path | None, cid: str) -> str:
+    """Read the last injected prompt fingerprint for a conversation without SQLite."""
+    marker = _flag_path(store_dir, cid, "prompt")
+    if not marker.exists():
+        return ""
+    try:
+        return marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def write_prompt_fingerprint(store_dir: Path | None, cid: str, prompt_text: str) -> None:
+    """Persist the active prompt fingerprint so intermediate steps exit in memory."""
+    fp = compute_prompt_fingerprint(prompt_text)
+    if not fp:
+        return
+    flags_dir = _guard_flags_dir(store_dir)
+    flags_dir.mkdir(parents=True, exist_ok=True)
+    _flag_path(store_dir, cid, "prompt").write_text(fp, encoding="utf-8")
+
+
+def write_last_error_flag(
+    store_dir: Path | None,
+    cid: str,
+    tool_name: str,
+    error_text: str,
+) -> None:
+    """Record a one-shot redacted error marker for JIT recovery on next PreInvocation."""
+    cleaned = redact_text(error_text.strip()[:260])
+    if not cleaned:
+        return
+    flags_dir = _guard_flags_dir(store_dir)
+    flags_dir.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"tool": tool_name.strip(), "error": cleaned})
+    _flag_path(store_dir, cid, "last_err").write_text(payload, encoding="utf-8")
+
+
+def pop_last_error_flag(store_dir: Path | None, cid: str) -> dict[str, str] | None:
+    """Atomically read and delete the one-shot JIT error marker if present."""
+    marker = _flag_path(store_dir, cid, "last_err")
+    if not marker.exists():
+        return None
+    try:
+        raw = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        raw = ""
+    finally:
+        marker.unlink(missing_ok=True)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"tool": "", "error": raw[:260]}
+    if isinstance(parsed, dict) and parsed.get("error"):
+        return {
+            "tool": str(parsed.get("tool", "")),
+            "error": str(parsed.get("error", "")),
+        }
+    return None
+
+
 def _save_state_fast(
     conn: "sqlite3.Connection",
     state: dict[str, Any],
@@ -282,7 +360,14 @@ def try_pre_invocation_fast(payload: dict[str, Any], store_dir: Path | None) -> 
             "injectSteps": [{"errorMessage": {"userMessage": msg}}],
             "terminationBehavior": "terminate",
         }
-    return {}
+    if has_guard_flag(store_dir, cid, "last_err"):
+        return None
+    last_input = str(payload.get("lastUserInput", "") or "").strip()
+    if not last_input:
+        return {}
+    if read_prompt_fingerprint(store_dir, cid) == compute_prompt_fingerprint(last_input):
+        return {}
+    return None
 
 
 def try_pre_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> dict[str, Any] | None:
@@ -411,6 +496,7 @@ def try_post_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> d
 
         state = _load_state_fast(conn, cid)
         if error_text:
+            write_last_error_flag(store_dir, cid, tool_name, error_text)
             state["consecutive_errors"] = int(state.get("consecutive_errors", 0)) + 1
             sig = f"{tool_name}:{json.dumps(args, sort_keys=True)[:120]}"
             if sig == state.get("last_tool_signature"):

@@ -43,13 +43,13 @@ def isolated_store(tmp_path: Path) -> EvolutionStore:
 
 
 def test_hooks_json_removes_pre_invocation_and_uses_no_site_startup() -> None:
-    """Verify hooks.json drops PreInvocation, trims PostToolUse, and uses python -S."""
+    """Verify high-frequency hooks (PreInvocation, PreToolUse, PostToolUse) use python -S."""
     hooks_path = _PLUGIN_ROOT / "hooks.json"
     with hooks_path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
 
     lifecycle = data["evolution-lifecycle"]
-    assert "PreInvocation" not in lifecycle
+    assert "python -S -X utf8" in lifecycle["PreInvocation"][0]["command"]
 
     pre_group = lifecycle["PreToolUse"][0]
     post_group = lifecycle["PostToolUse"][0]
