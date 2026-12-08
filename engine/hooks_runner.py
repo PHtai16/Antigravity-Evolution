@@ -338,6 +338,7 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
         analyze_and_record,
         parse_transcript_steps_incremental,
     )
+    from engine.workflow_evolver import evolve_completed_workflow
 
     if hook_input.terminationReason and hook_input.terminationReason != "NO_TOOL_CALL":
         return {}
@@ -401,6 +402,20 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     unprocessed = store.list_unprocessed_events(limit=50)
     if unprocessed:
         store.mark_events_processed([ev.event_id for ev in unprocessed if ev.conversation_id == cid])
+    evolve_completed_workflow(
+        store=store,
+        conversation_id=cid,
+        objective=hook_input.lastUserInput[:200],
+        step_count=len(steps),
+        error_count=info["error_count"],
+        tests_executed=info["tests_executed"],
+        final_step_error=(str(steps[-1].get("status", "")).upper() == "ERROR"),
+        tools_used=info["tools_used"],
+        subagents_used=[pair[0] for pair in info["subagents_used"]],
+        edited_code_files=info["edited_code_files"],
+        workspace_paths=hook_input.workspacePaths,
+        is_child_subagent=bool(state is not None and state.parent_conversation_id),
+    )
     auto_crystallize_skill_drafts(store)
     _maybe_run_periodic_stop_maintenance(store)
 
