@@ -1,10 +1,23 @@
-# Antigravity Evolution (`v3.1.0`)
+# Antigravity Evolution (`v3.2`)
 
-Multi-agent governance, intake clarification & Socratic challenge gate, workspace-scoped causal recovery learning, canonical skill routing, hook-enforced subagent lifecycle, `O(1)` incremental transcript analysis, Side Pane MCP App dashboard, `ENG-TEST-001` test-first governance, and `HUMAN-APPROVAL-001` safety gates for Google Antigravity (`2.0+`).
+Multi-agent orchestration, self-evolving causal learning, and zero-sloppiness engineering governance for Google Antigravity (`2.0+`).
 
 ---
 
-## Key Capabilities (`v3.1.0`)
+## Định hướng Gốc & Mục đích Cốt lõi (Founding North Star)
+
+Antigravity Evolution sinh ra để từ **một prompt yêu cầu đơn giản** của người dùng, hệ thống tự động vận hành trọn vẹn một chu trình kỹ thuật khép kín và ngày càng thông minh hơn:
+
+1. **Phân tích, Phản biện & Lên kế hoạch chi tiết**: Không đoán mò làm bừa khi yêu cầu chưa rõ; tự động khảo sát ngữ cảnh, phản biện kỹ thuật và hỏi chốt cho tới khi rõ ràng rồi lập kế hoạch thực thi cụ thể từng bước.
+2. **Chia việc & Điều phối Subagent song song để tăng tốc**: Tự động đánh giá quy mô công việc, chia tách các nhánh độc lập và điều phối các subagent chuyên trách chạy song song có kiểm soát xung đột tài nguyên để rút ngắn thời gian thực hiện. *(Kiến trúc v3.2 giữ 3 subagent chủ lực thường trực trong `agents/` để tối ưu ngữ cảnh mỗi lượt, đồng thời bảo toàn nguyên vẹn 5 subagent chuyên biệt trong `agents_archived/` và 6 skill gốc trong `skills_archived/` để khôi phục 1 lệnh bất cứ khi nào cần mở rộng đội hình).*
+3. **Thực thi chuẩn xác, không mắc lỗi**: Chặn làm bừa trước khi sửa, khóa thao tác phá hủy, tự ngắt cầu dao khi kẹt vòng lặp đốt quota, và chống bệnh "tự viết tự khen" bằng kiểm thử thực tế kết hợp kiểm định đối kháng độc lập (`qa-engineer`, `security-reviewer`).
+4. **Tự tiến hóa & Tích lũy năng lực sau mỗi phiên**:
+   - **Với công việc đã từng thực hiện**: Nhớ chính xác lỗi thật trên máy và từng dự án để không bao giờ vấp lần hai, đồng thời đối chiếu hiệu quả để cải tiến cách làm gọn và nhanh hơn.
+   - **Với công việc mới có khả năng lặp đi lặp lại**: Tự động đúc kết quy trình đã kiểm chứng nhân quả thành Tri thức chuẩn (`VERIFIED` / `ACTIVE`) và kết tinh thành Skill tái sử dụng, giúp những lần gặp lại về sau chỉ cần một prompt ngắn là triển khai bài bản hơn hẳn lần đầu.
+
+---
+
+## Key Capabilities (`v3.2`)
 
 - **Intake Clarification & Socratic Challenge Gate (`v3.1.0`)**: Detects underspecified initial requests or risky architectural assumptions (`skip test`, `no backup`, hardcoded secrets) without falsely blocking follow-up commands in active threads, guiding the agent to inspect at most 2–3 files, push back on weak trade-offs, and resolve ambiguity via `ask_question` before mutating code.
 - **Workspace-Scoped Retrieval, Unicode Tokenization & Rule Generalization (`v3.1.0`)**: Locks repo-specific lessons to `repo:<slug>` so project paths never leak into unrelated or workspaceless sessions, tokenizes Unicode/Vietnamese prompts without slicing diacritics, verifies tool-domain execution before incrementing `helpful_count`, and consolidates multi-repo OS fixes via `cli.py optimize-v3-1`.
@@ -24,19 +37,27 @@ Multi-agent governance, intake clarification & Socratic challenge gate, workspac
 
 ```text
 antigravity-evolution/
-├── plugin.json              # Antigravity plugin manifest (v3.1.0)
+├── plugin.json              # Antigravity plugin manifest
 ├── hooks.json               # Lifecycle hooks (SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop)
 ├── mcp_config.json          # Native Side Pane MCP App server registration
 ├── pyproject.toml           # Python 3.10+ dependencies & pytest configuration
 ├── rules/
-│   └── AGENTS.md            # Concise Global Operating Charter (v3.1)
+│   └── AGENTS.md            # Concise Global Operating Charter & Founding North Star
 ├── docs/
 │   └── governance/          # On-demand complexity, learning, security & Git delivery policies
 │       ├── ENGINEERING_COMPLEXITY_LEVELS.md
 │       └── LEARNING_AND_SECURITY_POLICY.md
-├── agents/                  # 8 specialized subagent definitions
-├── skills/                  # 6 operational skills
-└── engine/                  # Core Python 3.10+ runtime & test suite (Schema v6)
+├── agents/                  # 3 active core subagents (qa-engineer, security-reviewer, software-developer)
+├── agents_archived/         # 5 preserved specialist subagents restorable via agent-restore
+├── skills/
+│   └── evolution-ops/       # Unified operational playbook
+├── skills_archived/         # 6 preserved legacy governance skills restorable via skill-restore
+└── engine/                  # Core Python 3.10+ runtime & test suite (Schema v6, modularized)
+    ├── _models/             # Lazy-loaded PEP 562 Pydantic domain submodules
+    ├── _store/              # Modular SQLite v6 WAL store mixins
+    ├── agent_registry.py    # Subagent & skill archive/restore manager
+    ├── migrations_legacy.py # Lazy-loaded historical store migrations
+    ├── cli_runner.py        # Lazy-loaded ManagedCLIRunner
     ├── causal_learning.py   # Failure taxonomy, causal evidence verifier & truncation guard
     ├── skill_registry.py    # Ecosystem skill inventory, overlap planner & progressive discovery
     ├── mcp_lifecycle.py     # Plugin manifest validator, MCP audit & stdio process verifier
