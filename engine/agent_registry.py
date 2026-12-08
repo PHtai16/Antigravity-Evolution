@@ -1,14 +1,21 @@
-"""Plugin subagent and internal skill archive/restore lifecycle manager (Phase 2)."""
+"""Plugin subagent, internal skill, and context profile lifecycle manager."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import shutil
 from typing import Any
 
+from engine._models._primitives import utc_now_iso
+
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
+DEFAULT_GLOBAL_CONFIG_PATH = Path.home() / ".gemini" / "config" / "config.json"
+DEFAULT_CONFIG_BACKUP_DIR = (
+    Path.home() / ".gemini" / "antigravity-backup" / "evolution-config-profiles"
+)
 
 CORE_ACTIVE_SUBAGENTS: frozenset[str] = frozenset({
     "qa-engineer",
@@ -23,20 +30,23 @@ BUILTIN_IDE_SUBAGENTS: frozenset[str] = frozenset({
     "image-generator",
 })
 
-_ACTIVE_AGENTS_CACHE: tuple[int, set[str]] | None = None
+VALID_CONTEXT_PROFILES: frozenset[str] = frozenset({"coding", "network", "full"})
+
+_CACHE_STATE: dict[str, tuple[int, set[str]] | None] = {"active_agents": None}
 
 
 def _validate_slug(name: str) -> str:
     """Validate an agent or skill directory/file slug against path traversal."""
     cleaned = (name or "").strip().lower()
     if not _SAFE_SLUG_RE.match(cleaned):
-        raise ValueError(f"Invalid component slug {name!r}: expected lowercase alphanumeric/hyphen.")
+        raise ValueError(
+            f"Invalid component slug {name!r}: expected lowercase alphanumeric/hyphen."
+        )
     return cleaned
 
 
 def get_active_subagent_names(plugin_root: Path | None = None) -> set[str]:
     """Return active Evolution subagents in `agents/*.md` plus Antigravity built-in subagents."""
-    global _ACTIVE_AGENTS_CACHE  # noqa: PLW0603
     root = plugin_root or _PLUGIN_ROOT
     agents_dir = root / "agents"
     use_default = plugin_root is None
@@ -46,8 +56,9 @@ def get_active_subagent_names(plugin_root: Path | None = None) -> set[str]:
     except OSError:
         mtime_ns = 0
 
-    if use_default and _ACTIVE_AGENTS_CACHE is not None and _ACTIVE_AGENTS_CACHE[0] == mtime_ns:
-        return set(_ACTIVE_AGENTS_CACHE[1])
+    cached = _CACHE_STATE["active_agents"]
+    if use_default and cached is not None and cached[0] == mtime_ns:
+        return set(cached[1])
 
     names = set(BUILTIN_IDE_SUBAGENTS)
     if agents_dir.exists():
@@ -56,7 +67,7 @@ def get_active_subagent_names(plugin_root: Path | None = None) -> set[str]:
                 names.add(md.stem.lower())
 
     if use_default:
-        _ACTIVE_AGENTS_CACHE = (mtime_ns, set(names))
+        _CACHE_STATE["active_agents"] = (mtime_ns, set(names))
     return names
 
 
@@ -66,7 +77,7 @@ def resolve_active_router_roles(
 ) -> list[tuple[str, str]]:
     """Filter or remap logical team roles onto subagents actually active in runtime.
 
-    Archived roles handled better directly by Main Coordinator (`planner-architect`,
+    Archived roles handled directly by Main Coordinator (`planner-architect`,
     `network-engineer`, `knowledge-engineer`, `master-orchestrator`) are omitted from
     `invoke_subagent` hints unless restored, while `researcher` remaps cleanly to
     Antigravity's built-in `research` subagent.
@@ -128,7 +139,6 @@ def archive_plugin_agent(
     force: bool = False,
 ) -> dict[str, Any]:
     """Move an active plugin subagent from `agents/` into `agents_archived/` non-destructively."""
-    global _ACTIVE_AGENTS_CACHE  # noqa: PLW0603
     slug = _validate_slug(agent_name)
     if slug in CORE_ACTIVE_SUBAGENTS and not force:
         raise ValueError(
@@ -143,7 +153,7 @@ def archive_plugin_agent(
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{slug}.md"
     shutil.move(str(src), str(dest))
-    _ACTIVE_AGENTS_CACHE = None
+    _CACHE_STATE["active_agents"] = None
     return {"archived": slug, "archived_path": str(dest)}
 
 
@@ -153,7 +163,6 @@ def restore_plugin_agent(
     plugin_root: Path | None = None,
 ) -> dict[str, Any]:
     """Restore one or all archived subagents from `agents_archived/` back into `agents/`."""
-    global _ACTIVE_AGENTS_CACHE  # noqa: PLW0603
     root = plugin_root or _PLUGIN_ROOT
     arch_dir = root / "agents_archived"
     act_dir = root / "agents"
@@ -173,7 +182,7 @@ def restore_plugin_agent(
         shutil.move(str(src), str(act_dir / src.name))
         restored.append(slug)
 
-    _ACTIVE_AGENTS_CACHE = None
+    _CACHE_STATE["active_agents"] = None
     return {"restored": restored, "active_dir": str(act_dir)}
 
 
@@ -210,3 +219,97 @@ def restore_plugin_skill(
         restored.append(slug)
 
     return {"restored_skills": restored, "active_skills_dir": str(act_dir)}
+
+
+def get_context_profile_status(config_path: Path | None = None) -> dict[str, Any]:
+    """Read current plugin context profile state from global `config.json` without mutation."""
+    target = config_path if config_path is not None else DEFAULT_GLOBAL_CONFIG_PATH
+    nea_enabled = True
+    design_enabled = True
+    exists = target.exists()
+
+    if exists:
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            plugins = raw.get("plugins") if isinstance(raw, dict) else None
+            if isinstance(plugins, dict):
+                nea_cfg = plugins.get("nea-network")
+                if isinstance(nea_cfg, dict) and "enabled" in nea_cfg:
+                    nea_enabled = bool(nea_cfg["enabled"])
+                des_cfg = plugins.get("design-playbooks")
+                if isinstance(des_cfg, dict) and "enabled" in des_cfg:
+                    design_enabled = bool(des_cfg["enabled"])
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if not nea_enabled:
+        mode = "coding"
+    elif not design_enabled:
+        mode = "network"
+    else:
+        mode = "full"
+
+    return {
+        "mode": mode,
+        "nea_network_enabled": nea_enabled,
+        "design_playbooks_enabled": design_enabled,
+        "config_exists": exists,
+    }
+
+
+def set_context_profile(
+    mode: str,
+    config_path: Path | None = None,
+    backup_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Switch plugin context profile (`coding`, `network`, `full`) with automatic `.bak` backup."""
+    normalized = (mode or "").strip().lower()
+    if normalized not in VALID_CONTEXT_PROFILES:
+        raise ValueError(
+            f"Invalid context profile {mode!r}; expected one of {sorted(VALID_CONTEXT_PROFILES)}."
+        )
+
+    target = config_path if config_path is not None else DEFAULT_GLOBAL_CONFIG_PATH
+    bdir = backup_dir if backup_dir is not None else DEFAULT_CONFIG_BACKUP_DIR
+    bdir.mkdir(parents=True, exist_ok=True)
+
+    current_data: dict[str, Any] = {}
+    backup_path_str = ""
+    if target.exists():
+        raw_text = target.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("Target config.json root must be a JSON object.")
+        current_data = parsed
+        stamp = re.sub(r"[^0-9T]", "", utc_now_iso())[:15]
+        bak_file = bdir / f"config.{stamp}.json.bak"
+        bak_file.write_text(raw_text, encoding="utf-8")
+        backup_path_str = str(bak_file)
+
+    plugins_raw = current_data.get("plugins")
+    plugins: dict[str, Any] = dict(plugins_raw) if isinstance(plugins_raw, dict) else {}
+
+    def _set_enabled(plug_slug: str, flag: bool) -> None:
+        existing_entry = plugins.get(plug_slug)
+        entry = dict(existing_entry) if isinstance(existing_entry, dict) else {}
+        entry["enabled"] = flag
+        plugins[plug_slug] = entry
+
+    if normalized == "coding":
+        _set_enabled("nea-network", False)
+    elif normalized == "network":
+        _set_enabled("nea-network", True)
+        _set_enabled("design-playbooks", False)
+    else:
+        _set_enabled("nea-network", True)
+        _set_enabled("design-playbooks", True)
+
+    current_data["plugins"] = plugins
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = target.with_suffix(".json.tmp")
+    tmp_target.write_text(json.dumps(current_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_target.replace(target)
+
+    status = get_context_profile_status(config_path=target)
+    status["backup_path"] = backup_path_str
+    return status

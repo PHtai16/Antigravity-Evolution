@@ -93,6 +93,20 @@ def _inject_verified_context_for_query(
             if cur_bytes + len(skill_hint.encode("utf-8")) + 1 <= 1650:
                 msg_parts.append(skill_hint)
 
+    if plan.domain == "network":
+        from engine.agent_registry import get_context_profile_status
+
+        profile_status = get_context_profile_status()
+        if not profile_status.get("nea_network_enabled", True):
+            net_hint = (
+                "[Plugin Context Hint] Network task detected while 'nea-network' is disabled "
+                "(Coding profile); re-enable Network or Full profile in the Evolution Side Pane "
+                "if live NEA MCP tools are needed."
+            )
+            cur_net_bytes = len("\n".join(msg_parts).encode("utf-8"))
+            if cur_net_bytes + len(net_hint.encode("utf-8")) + 1 <= 1650:
+                msg_parts.append(net_hint)
+
     if plan.execution_path == ExecutionPath.MULTI_AGENT and plan.recommended_agents:
         from engine.agent_registry import resolve_active_router_roles
 
@@ -280,6 +294,34 @@ def _filter_attributed_lesson_ids(
     return attributed
 
 
+def _maybe_run_periodic_stop_maintenance(store: Any, interval: int = 15) -> bool:
+    """Increment Stop counter and run staleness + conflict hygiene every `interval` stops."""
+    flags_dir = Path(store.root_dir) / ".guard_flags"
+    counter_path = flags_dir / "stop_maint_counter"
+    count = 0
+    try:
+        flags_dir.mkdir(parents=True, exist_ok=True)
+        if counter_path.exists():
+            raw = counter_path.read_text(encoding="utf-8").strip()
+            count = int(raw) if raw.isdigit() else 0
+    except OSError:
+        count = 0
+
+    count += 1
+    ran_maintenance = False
+    if interval > 0 and count >= interval:
+        store.refresh_staleness()
+        store.detect_and_mark_conflicts()
+        count = 0
+        ran_maintenance = True
+
+    try:
+        counter_path.write_text(str(count), encoding="utf-8")
+    except OSError:
+        pass
+    return ran_maintenance
+
+
 def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     """Run O(1) incremental transcript analysis, verified outcome attribution, and ENG-TEST-001 guard."""
     from engine.governor import reconcile_running_subagent_tasks
@@ -354,6 +396,7 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     if unprocessed:
         store.mark_events_processed([ev.event_id for ev in unprocessed if ev.conversation_id == cid])
     auto_crystallize_skill_drafts(store)
+    _maybe_run_periodic_stop_maintenance(store)
 
     if (
         not hook_input.continuationActive

@@ -466,8 +466,13 @@ _PLUGIN_REPO_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _REPO_RELATIVE_SUBPATH_RE = re.compile(
-    r"(?:^|[\s\"'`])(?:ui[\\/]src|core[\\/](?:runtime|orchestration|events)|"
-    r"tests[\\/](?:unit|integration|runtime|quality|stage_a|e2e)|api[\\/]routes_)",
+    r"(?:(?:^|[\s\"'`(=])(?:ui[\\/]src|core[\\/.](?:runtime|orchestration|events|tools|tasks|skills)|"
+    r"tools[\\/.](?:registry_bootstrap|code|files)|engines[\\/](?:antigravity|[A-Za-z0-9_-]+)|"
+    r"agents[\\/]roles[\\/]|docs[\\/](?:PROGRESS|governance)[\\/.]|"
+    r"tests[\\/](?:unit|integration|runtime|quality|stage_a|e2e|skills|orchestration|api|acceptance|\*\*)|"
+    r"api[\\/]routes_|apps[\\/]|scripts[\\/]|\.venv[\\/]Scripts[\\/]python)"
+    r"|\b[0-9a-f]{7}\s+(?:feat|fix|docs|chore|refactor|test)\("
+    r"|\b(?:NEAClient\.__init__|WorkflowLifecycleController)\b)",
     re.IGNORECASE,
 )
 
@@ -496,6 +501,8 @@ def infer_workspace_scope(
                 first_slug = Path(workspace_paths[0]).name.strip().lower()
                 if first_slug:
                     return f"repo:{first_slug}"
+        elif _REPO_RELATIVE_SUBPATH_RE.search(sample):
+            return "repo:legacy-project"
     cur_os = platform.system().strip().lower()
     return "macos" if cur_os == "darwin" else (cur_os or "windows")
 

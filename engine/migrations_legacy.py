@@ -652,6 +652,7 @@ def optimize_knowledge_and_failures_v3_1(
             fid = str(f_row["failure_id"])
             tech = str(f_row["technology"] or "")
             symp = str(f_row["symptoms"] or "")
+            rc = str(f_row["root_cause"] or "")
             res = str(f_row["resolution"] or "")
             env = str(f_row["environment"] or "windows")
             occ = int(f_row["occurrence_count"] or 1)
@@ -666,7 +667,7 @@ def optimize_knowledge_and_failures_v3_1(
                     )
                 continue
 
-            inferred_f_scope = infer_workspace_scope(f"{tech} {symp} {res}")
+            inferred_f_scope = infer_workspace_scope(f"{tech} {symp} {rc} {res}")
             if not inferred_f_scope.startswith("repo:"):
                 tech_parts = [p.strip().lower() for p in tech.split(",") if p.strip()]
                 if (
@@ -676,8 +677,11 @@ def optimize_knowledge_and_failures_v3_1(
                     inferred_f_scope = f"repo:{tech_parts[1]}"
             target_env = inferred_f_scope if inferred_f_scope.startswith("repo:") else env
 
+            clean_symp = sanitize_instruction_text(symp)
+            clean_rc = sanitize_instruction_text(rc)
+            clean_res = sanitize_instruction_text(res)
             tool_prefix = tech.split(",")[0].strip().lower()
-            norm_symp = re.sub(r"\s+", " ", sanitize_instruction_text(symp).lower()).strip()[:60]
+            norm_symp = re.sub(r"\s+", " ", clean_symp.lower()).strip()[:60]
             f_key = f"{target_env}::{tool_prefix}::{norm_symp}"
             if f_key in seen_fail_keys:
                 duplicate_failures_demoted += 1
@@ -689,12 +693,18 @@ def optimize_knowledge_and_failures_v3_1(
                 continue
             seen_fail_keys.add(f_key)
 
-            if target_env != env:
-                scoped_failures += 1
+            needs_scrub = (clean_symp != symp) or (clean_rc != rc) or (clean_res != res)
+            if target_env != env or needs_scrub:
+                if target_env != env:
+                    scoped_failures += 1
                 if not dry_run:
                     conn.execute(
-                        "UPDATE failure_patterns SET environment = ? WHERE failure_id = ?",
-                        (target_env, fid),
+                        """
+                        UPDATE failure_patterns
+                        SET environment = ?, symptoms = ?, root_cause = ?, resolution = ?
+                        WHERE failure_id = ?
+                        """,
+                        (target_env, clean_symp, clean_rc, clean_res, fid),
                     )
 
     if rg_failures_demoted > 0 and not dry_run:

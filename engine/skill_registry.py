@@ -247,7 +247,7 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "evolution-operations",
         SkillDisposition.KEEP,
         "evolution-ops",
-        "Unified operational CLI playbook for Antigravity Evolution store, audits, Skill Factory, and rollback.",
+        "Foundational multi-agent orchestration, Socratic planning, verification, and self-evolving playbook.",
     ),
     "skill-factory": (
         "skill-authoring",
@@ -780,13 +780,22 @@ def _skill_roots_mtime_signature() -> str:
     return "|".join(parts)
 
 
+_META_EVOLUTION_QUERY_RE = re.compile(
+    r"(?:\bantigravity[-_\s]evolution\b|\bevolution\.db\b|\bevolution[-_]store\b|"
+    r"\bevolution[-_]ops\b|\bhooks_runner\b|\bguards_core\b|\bAGENTS\.md\b|"
+    r"\bcli\.py\b.*\b(?:evolution|skill|subagent|phase)\b|"
+    r"\b(?:evolution|subagent|skill)\b.*\bcli\.py\b)",
+    re.IGNORECASE,
+)
+
+
 def resolve_canonical_skill_hint(
     task_description: str,
     cache_dir: Path | None = None,
 ) -> str:
     """Return a <160-byte `[Skill Router]` hint in <2ms using mtime-cached ecosystem metadata."""
     cleaned = (task_description or "").strip()
-    if len(cleaned) < 6:
+    if len(cleaned) < 6 or _META_EVOLUTION_QUERY_RE.search(cleaned):
         return ""
 
     store_dir = cache_dir or (Path.home() / ".gemini" / "antigravity" / "evolution-store")

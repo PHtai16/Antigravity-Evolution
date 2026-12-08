@@ -1,5 +1,7 @@
 """Stdio MCP App server exposing the Antigravity Evolution Side Pane dashboard."""
 
+from __future__ import annotations
+
 import argparse
 from contextlib import closing
 import json
@@ -12,10 +14,45 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from engine.causal_learning import sanitize_instruction_text  # noqa: E402
-from engine.models import KnowledgeStatus  # noqa: E402
-from engine.redactor import redact_data  # noqa: E402
-from engine.store import EvolutionStore  # noqa: E402
+
+def _load_runtime_deps() -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
+    """Import store, redaction, and agent/profile registry helpers after sys.path bootstrap."""
+    from engine.agent_registry import (
+        archive_plugin_agent,
+        get_context_profile_status,
+        list_plugin_agents,
+        restore_plugin_agent,
+        set_context_profile,
+    )
+    from engine.causal_learning import sanitize_instruction_text
+    from engine.models import KnowledgeStatus
+    from engine.redactor import redact_data
+    from engine.store import EvolutionStore
+
+    return (
+        EvolutionStore,
+        KnowledgeStatus,
+        redact_data,
+        sanitize_instruction_text,
+        list_plugin_agents,
+        restore_plugin_agent,
+        archive_plugin_agent,
+        get_context_profile_status,
+        set_context_profile,
+    )
+
+
+(
+    EvolutionStore,
+    KnowledgeStatus,
+    redact_data,
+    sanitize_instruction_text,
+    list_plugin_agents,
+    restore_plugin_agent,
+    archive_plugin_agent,
+    get_context_profile_status,
+    set_context_profile,
+) = _load_runtime_deps()
 
 logger = logging.getLogger(__name__)
 
@@ -31,30 +68,23 @@ class EvolutionMCPServer:
         self,
         store: EvolutionStore,
         html_path: Path | None = None,
+        plugin_root: Path | None = None,
+        config_path: Path | None = None,
+        config_backup_dir: Path | None = None,
     ) -> None:
-        """Initialize EvolutionMCPServer with a target EvolutionStore and UI HTML path.
-
-        Args:
-            store: Persistent EvolutionStore instance.
-            html_path: Optional override path to the self-contained dashboard HTML file.
-        """
+        """Initialize EvolutionMCPServer with store, UI asset path, and optional isolated paths."""
         self.store = store
         self.html_path = html_path if html_path is not None else _UI_HTML_PATH
+        self.plugin_root = plugin_root if plugin_root is not None else _PLUGIN_ROOT
+        self.config_path = config_path
+        self.config_backup_dir = config_backup_dir
 
     def build_dashboard_snapshot(
         self,
         query: str = "",
         limit: int = 25,
     ) -> dict[str, Any]:
-        """Collect redacted store statistics, FTS5 lessons, draft skills, and proposals.
-
-        Args:
-            query: Optional FTS5 search keywords.
-            limit: Maximum number of knowledge items to include.
-
-        Returns:
-            Redacted dictionary suitable for MCP App structuredContent rendering.
-        """
+        """Collect redacted store statistics, FTS5 lessons, draft skills, proposals, and UI controls."""
         capped_limit = max(1, min(int(limit or 25), 100))
         items = self.store.query_knowledge(
             keywords=query.strip(),
@@ -65,6 +95,8 @@ class EvolutionMCPServer:
         skills = self.store.list_skill_specs()
         proposals = self.store.list_proposals()
         agent_stats = self.store.get_agent_stats()
+        subagent_roster = list_plugin_agents(plugin_root=self.plugin_root)
+        context_profile = get_context_profile_status(config_path=self.config_path)
 
         with closing(self.store._connect()) as conn:
             verified_count = int(
@@ -131,6 +163,8 @@ class EvolutionMCPServer:
             "skills": [sk.model_dump() for sk in skills],
             "proposals": proposal_dicts,
             "agent_stats": agent_stats,
+            "subagents": subagent_roster,
+            "context_profile": context_profile,
         }
         return _scrub_ui(redact_data(snapshot))
 
@@ -210,6 +244,35 @@ class EvolutionMCPServer:
                 },
                 "_meta": app_only_meta,
             },
+            {
+                "name": "evolution_app_toggle_subagent",
+                "title": "Restore or Archive Subagent",
+                "description": "App-only tool to restore an archived subagent or archive a non-core subagent.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "agent_name": {"type": "string"},
+                        "action": {"type": "string", "enum": ["restore", "archive"]},
+                    },
+                    "required": ["agent_name", "action"],
+                    "additionalProperties": False,
+                },
+                "_meta": app_only_meta,
+            },
+            {
+                "name": "evolution_app_set_context_profile",
+                "title": "Set Plugin Context Profile",
+                "description": "App-only tool to switch Coding, Network, or Full plugin profile with backup.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["coding", "network", "full"]},
+                    },
+                    "required": ["mode"],
+                    "additionalProperties": False,
+                },
+                "_meta": app_only_meta,
+            },
         ]
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -280,18 +343,48 @@ class EvolutionMCPServer:
                     "structuredContent": snap,
                     "isError": False,
                 }
+            case "evolution_app_toggle_subagent":
+                agent_name = str(arguments.get("agent_name", "") or "").strip().lower()
+                action = str(arguments.get("action", "") or "").strip().lower()
+                if not agent_name:
+                    raise ValueError("agent_name is required.")
+                if action == "restore":
+                    restore_plugin_agent(agent_name=agent_name, plugin_root=self.plugin_root)
+                    note = f"Restored subagent {agent_name}."
+                elif action == "archive":
+                    archive_plugin_agent(agent_name=agent_name, plugin_root=self.plugin_root)
+                    note = f"Archived subagent {agent_name}."
+                else:
+                    raise ValueError("action must be 'restore' or 'archive'.")
+                snap = self.build_dashboard_snapshot()
+                return {
+                    "content": [{"type": "text", "text": note}],
+                    "structuredContent": snap,
+                    "isError": False,
+                }
+            case "evolution_app_set_context_profile":
+                mode = str(arguments.get("mode", "") or "").strip().lower()
+                profile_res = set_context_profile(
+                    mode=mode,
+                    config_path=self.config_path,
+                    backup_dir=self.config_backup_dir,
+                )
+                snap = self.build_dashboard_snapshot()
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Context profile switched to {profile_res['mode']}.",
+                        }
+                    ],
+                    "structuredContent": snap,
+                    "isError": False,
+                }
             case _:
                 raise KeyError(f"Unknown tool: {name}")
 
     def handle_request(self, message: dict[str, Any]) -> dict[str, Any] | None:
-        """Process a single JSON-RPC 2.0 request or notification.
-
-        Args:
-            message: Parsed JSON-RPC 2.0 dictionary.
-
-        Returns:
-            JSON-RPC 2.0 response dict for requests, or None for notifications.
-        """
+        """Process a single JSON-RPC 2.0 request or notification."""
         method = str(message.get("method", ""))
         req_id = message.get("id")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
@@ -311,7 +404,7 @@ class EvolutionMCPServer:
                         },
                         "serverInfo": {
                             "name": "antigravity-evolution",
-                            "version": "3.0.0",
+                            "version": "3.2.0",
                         },
                     }
                 case "ping":
@@ -351,7 +444,7 @@ class EvolutionMCPServer:
                     tool_args = raw_args if isinstance(raw_args, dict) else {}
                     try:
                         result = self._call_tool(tool_name, tool_args)
-                    except (KeyError, ValueError, TypeError, PermissionError) as tool_exc:
+                    except (KeyError, ValueError, TypeError, PermissionError, FileNotFoundError) as tool_exc:
                         result = {
                             "content": [{"type": "text", "text": f"Error: {tool_exc}"}],
                             "isError": True,

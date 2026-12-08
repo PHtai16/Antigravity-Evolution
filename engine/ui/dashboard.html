@@ -74,6 +74,7 @@
     .metric-lbl { font-size: 11px; color: var(--fg-secondary); margin-top: 2px; }
     .tabs {
       display: flex;
+      flex-wrap: wrap;
       gap: 6px;
       border-bottom: 1px solid var(--border-main);
       margin-bottom: 10px;
@@ -85,7 +86,7 @@
       color: var(--fg-secondary);
       font: inherit;
       font-weight: 500;
-      padding: 6px 10px;
+      padding: 6px 9px;
       cursor: pointer;
     }
     .tab-btn.active {
@@ -117,6 +118,11 @@
       cursor: pointer;
     }
     .btn:hover { filter: brightness(1.1); }
+    .btn-active {
+      border-color: var(--accent-info);
+      color: var(--accent-info);
+      font-weight: 600;
+    }
     .btn-danger { color: var(--accent-err); }
     .btn-ok { color: var(--accent-ok); }
     .card-list { display: flex; flex-direction: column; gap: 8px; }
@@ -188,7 +194,7 @@
   <div class="header">
     <div class="title-wrap">
       <h1 class="title">Antigravity Evolution</h1>
-      <span id="schema-pill" class="ver-pill">v2.4 · FTS5</span>
+      <span id="schema-pill" class="ver-pill">v3.2 &middot; FTS5</span>
     </div>
     <button id="btn-refresh" type="button" class="btn">Refresh</button>
   </div>
@@ -215,14 +221,15 @@
   <div id="status-msg" class="status-bar">Ready</div>
 
   <nav class="tabs" role="tablist">
-    <button type="button" class="tab-btn active" data-tab="lessons">Lessons (FTS5)</button>
+    <button type="button" class="tab-btn active" data-tab="lessons">Lessons</button>
     <button type="button" class="tab-btn" data-tab="skills">Skills &amp; Proposals</button>
+    <button type="button" class="tab-btn" data-tab="controls">Controls</button>
     <button type="button" class="tab-btn" data-tab="health">Telemetry</button>
   </nav>
 
   <section id="panel-lessons">
     <div class="toolbar">
-      <input id="q-input" class="search-input" type="search" placeholder="Search FTS5 BM25 (e.g. powershell, sqlite3, OperationalError)...">
+      <input id="q-input" class="search-input" type="search" placeholder="Search FTS5 BM25 (e.g. powershell, sqlite3, pytest)...">
       <button id="btn-search" type="button" class="btn">Search</button>
     </div>
     <div id="lessons-list" class="card-list"></div>
@@ -230,6 +237,10 @@
 
   <section id="panel-skills" class="hidden">
     <div id="skills-list" class="card-list"></div>
+  </section>
+
+  <section id="panel-controls" class="hidden">
+    <div id="controls-list" class="card-list"></div>
   </section>
 
   <section id="panel-health" class="hidden">
@@ -283,6 +294,61 @@
           .replace(/'/g, "&#39;");
       }
 
+      function renderControls(data) {
+        const controlsEl = document.getElementById("controls-list");
+        const prof = data.context_profile || { mode: "full", nea_network_enabled: true, design_playbooks_enabled: true };
+        const subs = data.subagents || { active: [], archived: [] };
+        const curMode = String(prof.mode || "full");
+
+        const profileCard = `
+          <div class="item-card">
+            <div class="item-head">
+              <div class="item-title">Plugin Context Profile</div>
+              <span class="badge badge-ok">active: ${esc(curMode)}</span>
+            </div>
+            <div class="item-summary">
+              Toggle optional MCP/skill bundles with automatic config.json backup. Coding disables nea-network (49 lazy tools); Network enables nea-network; Full enables all plugins.
+            </div>
+            <div class="badges">
+              <button type="button" class="btn ${curMode === "coding" ? "btn-active" : ""}" data-profile="coding">Coding (Lean)</button>
+              <button type="button" class="btn ${curMode === "network" ? "btn-active" : ""}" data-profile="network">Network</button>
+              <button type="button" class="btn ${curMode === "full" ? "btn-active" : ""}" data-profile="full">Full</button>
+            </div>
+          </div>
+        `;
+
+        const activeRows = (subs.active || []).map((ag) => `
+          <div class="item-card">
+            <div class="item-head">
+              <div class="item-title">${esc(ag.name)}</div>
+              ${ag.core
+                ? '<span class="badge badge-ok">Core Active</span>'
+                : `<button type="button" class="btn btn-danger" data-agent="${esc(ag.name)}" data-agent-act="archive">Archive</button>`
+              }
+            </div>
+            <div class="item-footer">
+              <span>Active in agents/</span>
+              <span>${esc(ag.bytes)} bytes</span>
+            </div>
+          </div>
+        `).join("");
+
+        const archivedRows = (subs.archived || []).map((ag) => `
+          <div class="item-card">
+            <div class="item-head">
+              <div class="item-title">${esc(ag.name)}</div>
+              <button type="button" class="btn btn-ok" data-agent="${esc(ag.name)}" data-agent-act="restore">Restore</button>
+            </div>
+            <div class="item-footer">
+              <span>Archived in agents_archived/ (0 prompt tokens)</span>
+              <span>${esc(ag.bytes)} bytes</span>
+            </div>
+          </div>
+        `).join("");
+
+        controlsEl.innerHTML = profileCard + activeRows + archivedRows;
+      }
+
       function renderAll(data) {
         if (!data || typeof data !== "object") return;
         latestState = data;
@@ -291,7 +357,7 @@
         document.getElementById("m-reused").textContent = stats.total_reuses ?? 0;
         document.getElementById("m-drafts").textContent = (data.skills || []).length;
         document.getElementById("m-sessions").textContent = stats.sessions_tracked ?? 0;
-        document.getElementById("schema-pill").textContent = "v3.0 · Schema v" + (stats.schema_version ?? 6);
+        document.getElementById("schema-pill").textContent = "v3.2 \u00b7 Schema v" + (stats.schema_version ?? 6);
 
         const lessonsEl = document.getElementById("lessons-list");
         const items = data.knowledge || [];
@@ -312,7 +378,7 @@
                   <span class="badge badge-ok">+${esc(it.helpful_count || 0)} helpful</span>
                   ${it.ineffective_count ? `<span class="badge badge-warn">-${esc(it.ineffective_count)} miss</span>` : ""}
                 </div>
-                <span>${esc((it.tags || []).slice(0, 3).join(" · "))}</span>
+                <span>${esc((it.tags || []).slice(0, 3).join(" \u00b7 "))}</span>
               </div>
             </div>
           `).join("");
@@ -338,7 +404,7 @@
           cards.push(`
             <div class="item-card">
               <div class="item-head">
-                <div class="item-title">[Proposal · ${esc(pr.status)}] ${esc(pr.title)}</div>
+                <div class="item-title">[Proposal \u00b7 ${esc(pr.status)}] ${esc(pr.title)}</div>
                 ${actionable ? `
                   <div class="badges">
                     <button type="button" class="btn btn-ok" data-prop="${esc(pr.proposal_id)}" data-hash="${esc(pr.content_hash || "")}" data-dec="approved">Approve</button>
@@ -352,14 +418,16 @@
         }
         skillsEl.innerHTML = cards.length ? cards.join("") : '<div class="empty">No active skill drafts or proposals.</div>';
 
+        renderControls(data);
+
         const healthEl = document.getElementById("health-list");
         const agents = data.agent_stats || [];
         healthEl.innerHTML = `
           <div class="item-card">
             <div class="item-title">Hook &amp; Store Engine</div>
             <div class="item-summary">
-              SQLite FTS5 BM25 ranking active · Failure patterns stored: ${esc(stats.failure_patterns_count ?? 0)} ·
-              Fast-path python -S guards active on PreInvocation, PreToolUse, PostToolUse.
+              SQLite FTS5 BM25 ranking active \u00b7 Failure patterns stored: ${esc(stats.failure_patterns_count ?? 0)} \u00b7
+              Autonomous Stop maintenance &amp; fast-path python -S guards active.
             </div>
           </div>
         ` + agents.map((ag) => `
@@ -417,6 +485,7 @@
           const target = btn.getAttribute("data-tab");
           document.getElementById("panel-lessons").classList.toggle("hidden", target !== "lessons");
           document.getElementById("panel-skills").classList.toggle("hidden", target !== "skills");
+          document.getElementById("panel-controls").classList.toggle("hidden", target !== "controls");
           document.getElementById("panel-health").classList.toggle("hidden", target !== "health");
         });
       });
@@ -436,7 +505,10 @@
       });
 
       document.body.addEventListener("click", (e) => {
-        const retireId = e.target && e.target.getAttribute && e.target.getAttribute("data-retire");
+        const target = e.target;
+        if (!target || !target.getAttribute) return;
+
+        const retireId = target.getAttribute("data-retire");
         if (retireId) {
           callAppTool("evolution_app_retire_item", {
             item_id: retireId,
@@ -444,9 +516,26 @@
           });
           return;
         }
-        const propId = e.target && e.target.getAttribute && e.target.getAttribute("data-prop");
-        const dec = e.target && e.target.getAttribute && e.target.getAttribute("data-dec");
-        const propHash = (e.target && e.target.getAttribute && e.target.getAttribute("data-hash")) || "";
+
+        const profileMode = target.getAttribute("data-profile");
+        if (profileMode) {
+          callAppTool("evolution_app_set_context_profile", { mode: profileMode });
+          return;
+        }
+
+        const agentName = target.getAttribute("data-agent");
+        const agentAct = target.getAttribute("data-agent-act");
+        if (agentName && agentAct) {
+          callAppTool("evolution_app_toggle_subagent", {
+            agent_name: agentName,
+            action: agentAct,
+          });
+          return;
+        }
+
+        const propId = target.getAttribute("data-prop");
+        const dec = target.getAttribute("data-dec");
+        const propHash = target.getAttribute("data-hash") || "";
         if (propId && dec) {
           callAppTool("evolution_app_decide_proposal", {
             proposal_id: propId,
@@ -458,7 +547,7 @@
 
       sendRpc("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "Antigravity Evolution", version: "3.0.0" },
+        appInfo: { name: "Antigravity Evolution", version: "3.2.0" },
         appCapabilities: {},
       }).then((initRes) => {
         if (initRes && initRes.hostContext) applyContext(initRes.hostContext);

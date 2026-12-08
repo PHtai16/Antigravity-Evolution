@@ -105,8 +105,24 @@ class _FailuresEventsMixin:
 
     def save_failure_pattern(self, pattern: FailurePattern) -> FailurePattern:
         """Persist a redacted FailurePattern, deduplicating matching technology/symptom signatures."""
-        from engine.models import FailurePattern  # noqa: PLC0415
-        sanitized = FailurePattern.model_validate(redact_data(pattern.model_dump()))
+        from engine.causal_learning import sanitize_instruction_text
+        from engine.models import FailurePattern
+
+        raw_dump = redact_data(pattern.model_dump())
+        for field_name in (
+            "symptoms",
+            "root_cause",
+            "resolution",
+            "applicability_conditions",
+            "known_limitations",
+        ):
+            if isinstance(raw_dump.get(field_name), str):
+                raw_dump[field_name] = sanitize_instruction_text(raw_dump[field_name])
+        if isinstance(raw_dump.get("failed_approaches"), list):
+            raw_dump["failed_approaches"] = [
+                sanitize_instruction_text(str(v)) for v in raw_dump["failed_approaches"]
+            ]
+        sanitized = FailurePattern.model_validate(raw_dump)
         sig = self._failure_signature(sanitized.technology, sanitized.symptoms)
         with closing(self._connect()) as conn, conn:
             existing = conn.execute(
