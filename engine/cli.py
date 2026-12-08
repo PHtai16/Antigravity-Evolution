@@ -101,6 +101,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sdisc.add_argument("--task", required=True)
     p_sdisc.add_argument("--limit", type=int, default=3)
 
+    sub.add_parser("agent-list", help="List active and archived plugin subagents with byte footprints")
+
+    p_aarch = sub.add_parser("agent-archive", help="Archive an active plugin subagent into agents_archived/")
+    p_aarch.add_argument("agent_name")
+    p_aarch.add_argument("--force", action="store_true", help="Allow archiving one of the 3 core subagents")
+
+    p_arest = sub.add_parser("agent-restore", help="Restore an archived plugin subagent back into agents/")
+    p_arest.add_argument("agent_name", nargs="?", default="")
+    p_arest.add_argument("--all", action="store_true", dest="restore_all", help="Restore all archived subagents")
+
+    p_srest = sub.add_parser("skill-restore", help="Restore an archived internal skill back into skills/")
+    p_srest.add_argument("skill_name", nargs="?", default="")
+    p_srest.add_argument("--all", action="store_true", dest="restore_all", help="Restore all archived internal skills")
+
     sub.add_parser("mcp-audit", help="Audit global and plugin MCP server lifecycles, schema validity, and duplicates")
 
     p_rb = sub.add_parser("rollback", help="Rollback an item to a previous version")
@@ -301,6 +315,22 @@ def main(argv: list[str] | None = None) -> int:
             from engine.skill_registry import discover_skills_for_task
 
             out = {"recommended_skills": discover_skills_for_task(args.task, max_results=args.limit)}
+        case "agent-list":
+            from engine.agent_registry import list_plugin_agents
+
+            out = list_plugin_agents()
+        case "agent-archive":
+            from engine.agent_registry import archive_plugin_agent
+
+            out = archive_plugin_agent(args.agent_name, force=args.force)
+        case "agent-restore":
+            from engine.agent_registry import restore_plugin_agent
+
+            out = restore_plugin_agent(args.agent_name, restore_all=args.restore_all)
+        case "skill-restore":
+            from engine.agent_registry import restore_plugin_skill
+
+            out = restore_plugin_skill(args.skill_name, restore_all=args.restore_all)
         case "mcp-audit":
             from engine.mcp_lifecycle import audit_mcp_lifecycle
 

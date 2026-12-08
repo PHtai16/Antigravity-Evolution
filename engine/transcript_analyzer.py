@@ -45,6 +45,7 @@ _PROTECTED_EVOLUTION_TARGETS: tuple[re.Pattern[str], ...] = (
     re.compile(r"engine[\\/]redactor\.py$", re.IGNORECASE),
     re.compile(r"human-approval-gate[\\/]SKILL\.md$", re.IGNORECASE),
     re.compile(r"test-first-governance[\\/]SKILL\.md$", re.IGNORECASE),
+    re.compile(r"evolution-ops[\\/]SKILL\.md$", re.IGNORECASE),
 )
 
 _FORBIDDEN_SELF_MOD_RE = re.compile(

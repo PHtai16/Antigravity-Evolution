@@ -48,14 +48,21 @@ def discover_existing_skills(
         for pdir in sorted(plugins_root.iterdir()):
             if pdir.is_dir() and (pdir / "skills").exists():
                 default_roots.append(pdir / "skills")
+    from engine.skill_registry import _parse_frontmatter  # noqa: PLC0415
+
     roots = list(extra_skill_roots) if extra_skill_roots is not None else default_roots
+    expanded_roots: list[Path] = []
     for root in roots:
+        expanded_roots.append(root)
+        if root.name == "skills" and (root.parent / "skills_archived").exists():
+            expanded_roots.append(root.parent / "skills_archived")
+
+    for root in expanded_roots:
         if not root.exists():
             continue
         for skill_md in root.glob("*/SKILL.md"):
             text = skill_md.read_text(encoding="utf-8", errors="replace")
-            desc_match = re.search(r"description:\s*([^\n]+)", text)
-            desc = desc_match.group(1).strip() if desc_match else skill_md.parent.name
+            _, desc, _ = _parse_frontmatter(text, skill_md.parent.name)
             found[skill_md.parent.name] = desc
 
     for spec in store.list_skill_specs():

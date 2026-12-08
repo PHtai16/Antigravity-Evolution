@@ -323,8 +323,13 @@ def test_verified_lesson_attribution_skips_unexercised_chat_turns_and_clears_buf
     assert after_turn3.helpful_count == 1
 
 
-def test_canonical_skill_router_hint_uses_fast_cache(tmp_path: Path) -> None:
-    """Verify resolve_canonical_skill_hint caches metadata and resolves domain skills in <15ms."""
+def test_canonical_skill_router_hint_uses_fast_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify resolve_canonical_skill_hint caches metadata and skips disk walk on cache hit."""
+    from engine import skill_registry
+
     hint1 = resolve_canonical_skill_hint(
         "Troubleshoot Cisco OSPF VLAN trunk connectivity and firewall drop",
         cache_dir=tmp_path,
@@ -332,14 +337,15 @@ def test_canonical_skill_router_hint_uses_fast_cache(tmp_path: Path) -> None:
     assert (tmp_path / "skill_discovery_cache.json").exists()
     assert hint1.startswith("[Skill Router] canonical=")
 
-    t0 = time.perf_counter()
+    def _forbid_rescan(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("audit_skill_ecosystem should not run on valid mtime cache hit")
+
+    monkeypatch.setattr(skill_registry, "audit_skill_ecosystem", _forbid_rescan)
     hint2 = resolve_canonical_skill_hint(
         "Troubleshoot Cisco OSPF VLAN trunk connectivity and firewall drop",
         cache_dir=tmp_path,
     )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert hint2 == hint1
-    assert elapsed_ms < 25.0
 
 
 def test_subagent_hook_lifecycle_real_uuid_file_ownership_concurrency_and_kill_cleanup(
@@ -509,6 +515,7 @@ def test_subagent_hook_lifecycle_real_uuid_file_ownership_concurrency_and_kill_c
 
 def test_incremental_transcript_cursor_reads_o1_tail_and_recovers_on_rotation(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify O(1) incremental transcript reader skips historical bulk and extracts cross-turn recoveries."""
     tpath = tmp_path / "long_transcript.jsonl"
@@ -564,18 +571,27 @@ def test_incremental_transcript_cursor_reads_o1_tail_and_recovers_on_rotation(
         for st in appended:
             handle.write(json.dumps(st) + "\n")
 
-    t0 = time.perf_counter()
+    from engine import transcript_analyzer
+
+    real_loads = json.loads
+    decode_calls = 0
+
+    def _counting_loads(raw_s: str | bytes, *args: object, **kwargs: object) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_loads(raw_s, *args, **kwargs)
+
+    monkeypatch.setattr(transcript_analyzer.json, "loads", _counting_loads)
     window_steps, rew_line2, rew_off2 = parse_transcript_steps_incremental(
         tpath,
         last_line=rew_line1,
         last_byte_offset=rew_off1,
         overlap_lines=12,
     )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Must read ONLY the 12-line overlap + 4 new lines = 16 steps (NOT 1004!)
+    # Deterministic O(1) proof: decodes ONLY the 12-line overlap + 4 new lines = 16 JSON lines (NOT 1004!)
     assert len(window_steps) == 16
-    assert elapsed_ms < 150.0
+    assert decode_calls == 16
     lessons = extract_causal_recoveries(window_steps, transcript_path=tpath, tests_executed=True)
     assert len(lessons) == 1
     assert "--backup-dir bak" in lessons[0].recovery_action

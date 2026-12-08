@@ -94,17 +94,19 @@ def _inject_verified_context_for_query(
                 msg_parts.append(skill_hint)
 
     if plan.execution_path == ExecutionPath.MULTI_AGENT and plan.recommended_agents:
-        roles = ", ".join(
-            f"{a.agent_role}({a.model_tier.value})" for a in plan.recommended_agents
-        )
-        bp_note = f" blueprint={plan.reuse_blueprint_id}" if plan.reuse_blueprint_id else ""
-        route_hint = (
-            f"[Evolution 3.1 Router] path=multi_agent pattern={plan.coordination_pattern.value}"
-            f"{bp_note} roles=[{roles}]"
-        )
-        current_bytes = len("\n".join(msg_parts).encode("utf-8"))
-        if current_bytes + len(route_hint.encode("utf-8")) + 1 <= 1650:
-            msg_parts.append(route_hint)
+        from engine.agent_registry import resolve_active_router_roles
+
+        active_pairs = resolve_active_router_roles(plan.recommended_agents)
+        if active_pairs:
+            roles = ", ".join(f"{r}({t})" for r, t in active_pairs)
+            bp_note = f" blueprint={plan.reuse_blueprint_id}" if plan.reuse_blueprint_id else ""
+            route_hint = (
+                f"[Evolution 3.2 Router] path=multi_agent pattern={plan.coordination_pattern.value}"
+                f"{bp_note} roles=[{roles}]"
+            )
+            current_bytes = len("\n".join(msg_parts).encode("utf-8"))
+            if current_bytes + len(route_hint.encode("utf-8")) + 1 <= 1650:
+                msg_parts.append(route_hint)
 
     if not msg_parts:
         return {}

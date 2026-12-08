@@ -243,16 +243,22 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "gemini-frontend-design",
         "Its own description already defers websites to gemini-frontend-design; merge minimal dashboard rules as reference.",
     ),
+    "evolution-ops": (
+        "evolution-operations",
+        SkillDisposition.KEEP,
+        "evolution-ops",
+        "Unified operational CLI playbook for Antigravity Evolution store, audits, Skill Factory, and rollback.",
+    ),
     "skill-factory": (
         "skill-authoring",
         SkillDisposition.MERGE,
-        "continuous-learning",
-        "Overlaps Antigravity Evolution's gated 12-section Skill Factory (`continuous-learning`) and built-in `agy-customizations`.",
+        "evolution-ops",
+        "Overlaps Antigravity Evolution's gated 12-section Skill Factory (`evolution-ops`) and built-in `agy-customizations`.",
     ),
     "anthropics-skill-adapter": (
         "skill-authoring",
         SkillDisposition.ARCHIVE,
-        "continuous-learning",
+        "evolution-ops",
         "Rarely used one-off GitHub skill translation helper; archive outside global always-loaded skills.",
     ),
     "find-skills": (
@@ -331,8 +337,8 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
     "knowledge-base": (
         "desktop-commander-niche",
         SkillDisposition.MERGE,
-        "knowledge-retrieval",
-        "Overlaps Evolution's FTS5 verified knowledge store (`knowledge-retrieval`).",
+        "evolution-ops",
+        "Overlaps Evolution's FTS5 verified knowledge store (`evolution-ops`).",
     ),
     "desktop-commander-overview": (
         "desktop-commander-core",
@@ -367,8 +373,8 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
     "token-usage": (
         "telemetry",
         SkillDisposition.MERGE,
-        "evolution-maintenance",
-        "Superseded by Evolution's `cli.py usage-report` and `cli.py cost-report`.",
+        "evolution-ops",
+        "Superseded by Evolution's `cli.py usage-report` and `cli.py cost-report` (`evolution-ops`).",
     ),
     "prompt-engineer": (
         "niche-utility",
