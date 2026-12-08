@@ -70,7 +70,6 @@ class KnowledgeStatus(str, Enum):
     CONFLICTED = "CONFLICTED"
     QUARANTINED = "QUARANTINED"
     REVOKED = "REVOKED"
-    # Legacy v2 compatibility states
     RAW = "RAW"
     UNDER_REVIEW = "UNDER_REVIEW"
     DEPRECATED = "DEPRECATED"
@@ -234,5 +233,14 @@ class LeaseStatus(str, Enum):
     ACTIVE = "ACTIVE"
     RELEASED = "RELEASED"
     EXPIRED = "EXPIRED"
+
+
+class TelemetryRecordKind(str, Enum):
+    """Distinct semantic event types stored inside the unified telemetry_ledger."""
+
+    AGENT_PERFORMANCE = "AGENT_PERFORMANCE"
+    RESOURCE_CONSUMPTION = "RESOURCE_CONSUMPTION"
+    PHASE_COST_ATTRIBUTION = "PHASE_COST_ATTRIBUTION"
+
 
 

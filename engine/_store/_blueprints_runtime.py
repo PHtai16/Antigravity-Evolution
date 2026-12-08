@@ -96,7 +96,7 @@ class _BlueprintsRuntimeMixin:
     @staticmethod
     def _row_to_blueprint(row: sqlite3.Row) -> TeamBlueprint:
         """Convert a SQLite team_blueprints row into TeamBlueprint."""
-        from engine.models import AgentAssignment, TeamBlueprint  # noqa: PLC0415
+        from engine.models import AgentAssignment, TeamBlueprint
         return TeamBlueprint(
             blueprint_id=row["blueprint_id"],
             name=row["name"],
@@ -119,7 +119,7 @@ class _BlueprintsRuntimeMixin:
 
     def save_team_blueprint(self, blueprint: TeamBlueprint) -> TeamBlueprint:
         """Persist or update a versioned TeamBlueprint with snapshot history."""
-        from engine.models import TeamBlueprint  # noqa: PLC0415
+        from engine.models import TeamBlueprint
         sanitized = TeamBlueprint.model_validate(redact_data(blueprint.model_dump()))
         now = utc_now_iso()
         with closing(self._connect()) as conn, conn:
@@ -174,7 +174,7 @@ class _BlueprintsRuntimeMixin:
         self, blueprint_id: str, target_version: int, reason: str = "Blueprint rollback"
     ) -> TeamBlueprint:
         """Restore a TeamBlueprint to an earlier verified snapshot with audit trail."""
-        from engine.models import RollbackAuditRecord, TeamBlueprint  # noqa: PLC0415
+        from engine.models import RollbackAuditRecord, TeamBlueprint
         current = self.get_team_blueprint(blueprint_id)
         if current is None:
             raise KeyError(f"Blueprint {blueprint_id!r} not found.")
@@ -261,7 +261,7 @@ class _BlueprintsRuntimeMixin:
         change_reason: str = "Skill update",
     ) -> SkillSpec:
         """Save or update a versioned SkillSpec with immutable version snapshot."""
-        from engine.models import SkillSpec  # noqa: PLC0415
+        from engine.models import SkillSpec
         sanitized = SkillSpec.model_validate(redact_data(spec.model_dump()))
         sanitized.body_hash = compute_body_hash(
             sanitized.purpose,
@@ -324,7 +324,7 @@ class _BlueprintsRuntimeMixin:
 
     def get_skill_spec(self, skill_id: str) -> SkillSpec | None:
         """Retrieve a SkillSpec by skill_id."""
-        from engine.models import SkillSpec  # noqa: PLC0415
+        from engine.models import SkillSpec
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT spec_json FROM skill_registry WHERE skill_id = ?",
@@ -334,7 +334,7 @@ class _BlueprintsRuntimeMixin:
 
     def list_skill_specs(self, status: SkillLifecycleStatus | None = None) -> list[SkillSpec]:
         """List registered skills optionally filtered by lifecycle status."""
-        from engine.models import SkillSpec  # noqa: PLC0415
+        from engine.models import SkillSpec
         with closing(self._connect()) as conn:
             if status is not None:
                 rows = conn.execute(
@@ -360,7 +360,7 @@ class _BlueprintsRuntimeMixin:
         self, skill_id: str, target_version: int, reason: str = "Skill rollback"
     ) -> SkillSpec:
         """Restore a SkillSpec to a prior recorded version snapshot."""
-        from engine.models import RollbackAuditRecord, SkillSpec  # noqa: PLC0415
+        from engine.models import RollbackAuditRecord, SkillSpec
         current = self.get_skill_spec(skill_id)
         prev_ver = current.version if current is not None else 0
         prev_state = current.status.value if current is not None else "UNKNOWN"
@@ -391,7 +391,7 @@ class _BlueprintsRuntimeMixin:
 
     def save_runtime_task(self, node: RuntimeTaskNode) -> RuntimeTaskNode:
         """Persist or update a Multi-Agent Runtime DAG task node."""
-        from engine.models import RuntimeTaskNode  # noqa: PLC0415
+        from engine.models import RuntimeTaskNode
         sanitized = RuntimeTaskNode.model_validate(redact_data(node.model_dump()))
         sanitized.updated_at = utc_now_iso()
         with closing(self._connect()) as conn, conn:
@@ -418,7 +418,7 @@ class _BlueprintsRuntimeMixin:
 
     def get_runtime_task(self, task_id: str) -> RuntimeTaskNode | None:
         """Fetch a single RuntimeTaskNode by task_id."""
-        from engine.models import RuntimeTaskNode  # noqa: PLC0415
+        from engine.models import RuntimeTaskNode
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT task_json FROM runtime_tasks WHERE task_id = ?",
@@ -428,7 +428,7 @@ class _BlueprintsRuntimeMixin:
 
     def list_runtime_tasks(self, conversation_id: str = "") -> list[RuntimeTaskNode]:
         """List runtime DAG task nodes, optionally filtered by conversation_id."""
-        from engine.models import RuntimeTaskNode  # noqa: PLC0415
+        from engine.models import RuntimeTaskNode
         with closing(self._connect()) as conn:
             if conversation_id:
                 rows = conn.execute(
@@ -443,7 +443,7 @@ class _BlueprintsRuntimeMixin:
 
     def save_verification_run(self, result: CompletionGateResult) -> CompletionGateResult:
         """Persist a redacted Verification Engine CompletionGateResult."""
-        from engine.models import CompletionGateResult  # noqa: PLC0415
+        from engine.models import CompletionGateResult
         sanitized = CompletionGateResult.model_validate(redact_data(result.model_dump()))
         with closing(self._connect()) as conn, conn:
             conn.execute(
@@ -467,7 +467,7 @@ class _BlueprintsRuntimeMixin:
 
     def list_verification_runs(self, conversation_id: str = "") -> list[CompletionGateResult]:
         """Return stored CompletionGateResult entries newest first."""
-        from engine.models import CompletionGateResult  # noqa: PLC0415
+        from engine.models import CompletionGateResult
         with closing(self._connect()) as conn:
             if conversation_id:
                 rows = conn.execute(

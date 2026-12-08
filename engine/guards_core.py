@@ -45,6 +45,8 @@ PROTECTED_ACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bgit\s+(?:checkout\s+--|restore)\s+\.\s*$", re.IGNORECASE),
     re.compile(r"\b(ssh|plink|netmiko|napalm)\b.*(--commit|--apply|--push|configure\s+terminal)", re.IGNORECASE),
     re.compile(r"\bcli\.py\b.*\bapprove-proposal\b", re.IGNORECASE),
+    re.compile(r"\bcli\.py\b.*\bagent-archive\b.*--force\b", re.IGNORECASE),
+    re.compile(r"\bset_context_profile\s*\(", re.IGNORECASE),
     re.compile(r"\bsqlite3(?:\.exe)?\b.*evolution\.db\b", re.IGNORECASE),
     re.compile(r"evolution\.db\b.*\b(?:INSERT|UPDATE|DELETE|DROP|ALTER)\b", re.IGNORECASE),
     re.compile(
@@ -177,7 +179,7 @@ def classify_cli_error(message: str) -> str:
 
 def _fast_connect(store_dir: Path | None) -> "sqlite3.Connection | None":
     """Open evolution.db directly if schema is already initialized (>= v2)."""
-    import sqlite3  # noqa: PLC0415
+    import sqlite3
 
     root = store_dir if store_dir is not None else DEFAULT_STORE_DIR
     db_path = root / "evolution.db"
@@ -451,7 +453,7 @@ def try_pre_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> di
         }
 
     if tool_name == "invoke_subagent":
-        return None  # Delegate to full router/governor
+        return None
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
 
     safety = check_safety_gates(tool_name, args)
@@ -508,7 +510,7 @@ def try_pre_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> di
         return None
 
     with closing(conn), conn:
-        import uuid  # noqa: PLC0415
+        import uuid
 
         state = _load_state_fast(conn, cid)
         path_key = str(args.get("Path", "")).strip()
@@ -542,7 +544,7 @@ def try_post_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> d
     cid = str(payload.get("conversationId", ""))
 
     if tool_name in {"invoke_subagent", "manage_subagents"}:
-        return None  # Delegate subagent lifecycle & RuntimeTask tracking to full governor
+        return None
 
     if not error_text:
         needs_err_reset = has_guard_flag(store_dir, cid, "err")
@@ -562,7 +564,7 @@ def try_post_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> d
         return None
 
     with closing(conn), conn:
-        import uuid  # noqa: PLC0415
+        import uuid
 
         state = _load_state_fast(conn, cid)
         if error_text:

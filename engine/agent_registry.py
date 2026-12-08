@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from typing import Any
 
 from engine._models._primitives import utc_now_iso
@@ -203,7 +205,9 @@ def restore_plugin_skill(
             for sk_dir in sorted(arch_dir.iterdir()):
                 if sk_dir.is_dir() and (sk_dir / "SKILL.md").exists():
                     dest = act_dir / sk_dir.name
-                    if dest.exists():
+                    if dest.is_symlink():
+                        dest.unlink()
+                    elif dest.exists():
                         shutil.rmtree(dest)
                     shutil.move(str(sk_dir), str(dest))
                     restored.append(sk_dir.name)
@@ -213,7 +217,9 @@ def restore_plugin_skill(
         if not (src / "SKILL.md").exists():
             raise FileNotFoundError(f"Archived skill '{slug}' not found in {arch_dir}")
         dest = act_dir / slug
-        if dest.exists():
+        if dest.is_symlink():
+            dest.unlink()
+        elif dest.exists():
             shutil.rmtree(dest)
         shutil.move(str(src), str(dest))
         restored.append(slug)
@@ -281,7 +287,7 @@ def set_context_profile(
         if not isinstance(parsed, dict):
             raise ValueError("Target config.json root must be a JSON object.")
         current_data = parsed
-        stamp = re.sub(r"[^0-9T]", "", utc_now_iso())[:15]
+        stamp = re.sub(r"[^0-9T]", "", utc_now_iso())[:21]
         bak_file = bdir / f"config.{stamp}.json.bak"
         bak_file.write_text(raw_text, encoding="utf-8")
         backup_path_str = str(bak_file)
@@ -306,9 +312,18 @@ def set_context_profile(
 
     current_data["plugins"] = plugins
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_target = target.with_suffix(".json.tmp")
-    tmp_target.write_text(json.dumps(current_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp_target.replace(target)
+    serialized = json.dumps(current_data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix="config.", suffix=".tmp", dir=str(target.parent))
+    tmp_target = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_target.replace(target)
+    except BaseException:
+        tmp_target.unlink(missing_ok=True)
+        raise
 
     status = get_context_profile_status(config_path=target)
     status["backup_path"] = backup_path_str

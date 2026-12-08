@@ -208,7 +208,6 @@ def _check_quote_and_delimiter_balance(text: str) -> list[str]:
             idx += 1
             continue
 
-        # Outside quotes: detect PowerShell here-strings @' ... '@ and @" ... "@
         if ch == "@" and nxt == "'" and (idx == 0 or text[idx - 1] in " \t\r\n=(|;"):
             in_here_single = True
             idx += 2
@@ -248,7 +247,7 @@ def inspect_command_integrity(command_text: str) -> CommandIntegrityResult:
         CommandIntegrityResult with completeness boolean and concrete failure reasons.
     """
     stripped = command_text.strip()
-    from engine.models import CommandIntegrityResult  # noqa: PLC0415
+    from engine.models import CommandIntegrityResult
 
     has_uuid = bool(_UUID_RE.search(stripped))
     has_scratch = bool(_EPHEMERAL_SCRATCH_RE.search(stripped))
@@ -592,7 +591,7 @@ def evaluate_causal_link(
         CausalLinkAssessment with decision, lifecycle status, multi-axis scores, and rationale.
     """
     category = classify_failure_category(tool_name, failed_action, error_symptom)
-    from engine.models import CausalLinkAssessment, CommandIntegrityResult  # noqa: PLC0415
+    from engine.models import CausalLinkAssessment, CommandIntegrityResult
 
     env_fit = compute_environment_fit([environment_info])
 
@@ -623,7 +622,6 @@ def evaluate_causal_link(
             environment_fit=env_fit,
         )
 
-    # Integrity check on recovery command before anything else (Case C)
     if recovery_tool_name == "run_command":
         integrity = inspect_command_integrity(recovery_action)
     else:
@@ -641,7 +639,6 @@ def evaluate_causal_link(
             rejection_reason=f"truncated_or_incomplete_recovery:{','.join(integrity.reasons)}",
         )
 
-    # Case A: Active subagent collision MUST NEVER pair with another invoke_subagent
     if category == FailureCategory.AGENT_ALREADY_RUNNING:
         if recovery_tool_name == "invoke_subagent":
             return CausalLinkAssessment(
@@ -652,7 +649,6 @@ def evaluate_causal_link(
                 environment_fit=env_fit,
             )
 
-    # Resource exhaustion (CLI budget, subagent budget, quota) is session state, not fixed by arbitrary next command
     if category == FailureCategory.RESOURCE_EXHAUSTION:
         return CausalLinkAssessment(
             is_causal=False,
@@ -665,7 +661,6 @@ def evaluate_causal_link(
             rejection_reason="resource_exhaustion_requires_budget_governance_not_command_pair",
         )
 
-    # Ephemeral scratch recovery paths cannot generalize across future sessions
     if integrity.has_ephemeral_scratch:
         return CausalLinkAssessment(
             is_causal=False,
@@ -697,7 +692,6 @@ def evaluate_causal_link(
     jaccard = len(shared_tokens) / union_count
     overlap_min = len(shared_tokens) / max(1, min(len(failed_tokens), len(recovery_tokens)))
 
-    # Category-specific causal evidence verification
     if tool_name in {"read_file", "write_file", "edit_file"}:
         f_path = Path(failed_action.replace("\\", "/"))
         r_path = Path(recovery_action.replace("\\", "/"))
@@ -712,7 +706,6 @@ def evaluate_causal_link(
         evidence.append(f"same_target_filename:{f_path.name}")
         overlap_score = 0.85
     elif tool_name == "invoke_subagent":
-        # Must target the same subagent TypeName when fixing model routing or invocation args
         type_re = re.compile(r'"TypeName"\s*:\s*"([^"]+)"', re.IGNORECASE)
         m_fail = type_re.search(failed_action)
         m_rec = type_re.search(recovery_action)
@@ -739,9 +732,7 @@ def evaluate_causal_link(
                 environment_fit=env_fit,
             )
     else:
-        # run_command causal verification
         if category == FailureCategory.SYNTAX_ERROR:
-            # Case B: SyntaxError requires strong shared target/command overlap (reject unrelated $repo or different script)
             if len(shared_tokens) < 2 or overlap_min < 0.45:
                 return CausalLinkAssessment(
                     is_causal=False,
@@ -764,8 +755,6 @@ def evaluate_causal_link(
             evidence.append(f"cli_flag_corrected_for_same_command:{','.join(sorted(shared_tokens)[:4])}")
             overlap_score = min(0.92, 0.55 + 0.35 * overlap_min)
         elif category == FailureCategory.MISSING_DEPENDENCY:
-            # Command not found (e.g. `agy plugin list` -> `...GetAllPlugins` or `gh` -> `git ls-remote`)
-            # Must share at least 1 domain stem token (e.g. 'plugin' in 'getallplugins', 'git' in 'github') at close distance
             stem_match = any(
                 (ft in rt or rt in ft) and len(min(ft, rt, key=len)) >= 3
                 for ft in failed_tokens
@@ -782,7 +771,6 @@ def evaluate_causal_link(
             evidence.append("missing_binary_replaced_by_domain_equivalent_at_immediate_step")
             overlap_score = 0.76
         else:
-            # PATH_ERROR, CONFIGURATION_MISMATCH, PERMISSION_DENIED, etc.
             if len(shared_tokens) < 2 or (overlap_min < 0.40 and jaccard < 0.25):
                 return CausalLinkAssessment(
                     is_causal=False,
@@ -799,7 +787,6 @@ def evaluate_causal_link(
     specificity_bonus = 0.04 if category != FailureCategory.UNKNOWN_FAILURE else -0.10
 
     raw_conf = overlap_score * 0.78 + 0.10 + proximity_bonus + test_bonus + specificity_bonus
-    # Explicitly avoid artificial fixed 0.92 constant; clamp honestly to [0.45, 0.95]
     pattern_conf = round(max(0.45, min(0.95, raw_conf)), 4)
     if abs(pattern_conf - 0.92) < 1e-3:
         pattern_conf = 0.91
@@ -809,7 +796,6 @@ def evaluate_causal_link(
         4,
     )
 
-    # Only strong evidence reaches VERIFIED; weaker plausible links stay VALIDATED or CANDIDATE
     is_strong = (
         category != FailureCategory.UNKNOWN_FAILURE
         and pattern_conf >= 0.72

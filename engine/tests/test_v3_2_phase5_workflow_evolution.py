@@ -227,3 +227,77 @@ def test_handle_stop_triggers_workflow_evolution_automatically(tmp_path: Path) -
 
     matches = store.query_knowledge("merkle snapshot verifier", include_unverified=False)
     assert any(m.category == KnowledgeCategory.WORKFLOW for m in matches)
+
+
+def test_revoked_and_quarantined_workflows_never_resurrect_and_trivial_turns_skip(
+    tmp_path: Path,
+) -> None:
+    """Verify REVOKED/QUARANTINED workflow items stay retired and <3-step or low-signal turns skip."""
+    store = EvolutionStore(root_dir=tmp_path / "retired-wf-store")
+
+    trivial = evolve_completed_workflow(
+        store=store,
+        conversation_id="conv-triv",
+        objective="Implement deterministic bloom filter serializer",
+        step_count=2,
+        error_count=0,
+        tests_executed=True,
+        final_step_error=False,
+        tools_used=["edit_file", "run_command"],
+        subagents_used=[],
+        edited_code_files=["bloom/ser.py"],
+    )
+    assert trivial["action"] == "skipped_trivial_turn"
+    assert trivial["item_id"] is None
+
+    low_sig = evolve_completed_workflow(
+        store=store,
+        conversation_id="conv-low",
+        objective="ok",
+        step_count=5,
+        error_count=0,
+        tests_executed=True,
+        final_step_error=False,
+        tools_used=["edit_file", "run_command"],
+        subagents_used=[],
+        edited_code_files=["bloom/ser.py"],
+    )
+    assert low_sig["action"] == "skipped_low_signal_objective"
+
+    s1 = evolve_completed_workflow(
+        store=store,
+        conversation_id="conv-rev-1",
+        objective="Implement deterministic bloom filter serializer",
+        step_count=6,
+        error_count=1,
+        tests_executed=True,
+        final_step_error=False,
+        tools_used=["edit_file", "run_command"],
+        subagents_used=[],
+        edited_code_files=["bloom/ser.py"],
+    )
+    wf_id = s1["item_id"]
+    assert wf_id is not None
+
+    store.revoke_knowledge(wf_id, reason="Unsafe obsolete serializer pattern")
+    revoked_item = store.get_knowledge(wf_id)
+    assert revoked_item is not None
+    assert revoked_item.status == KnowledgeStatus.REVOKED
+
+    s2 = evolve_completed_workflow(
+        store=store,
+        conversation_id="conv-rev-2",
+        objective="Implement deterministic bloom filter serializer",
+        step_count=4,
+        error_count=0,
+        tests_executed=True,
+        final_step_error=False,
+        tools_used=["edit_file", "run_command"],
+        subagents_used=[],
+        edited_code_files=["bloom/ser.py"],
+    )
+    assert s2["action"] == "skipped_retired_workflow"
+    after_s2 = store.get_knowledge(wf_id)
+    assert after_s2 is not None
+    assert after_s2.status == KnowledgeStatus.REVOKED
+

@@ -9,7 +9,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from engine.guards_core import (  # noqa: E402
+from engine.guards_core import (
     compute_prompt_fingerprint,
     detect_untrusted_override,
     has_subagents_active_flag,
@@ -179,19 +179,31 @@ def handle_pre_invocation(hook_input: Any, store: Any) -> dict[str, Any]:
     cid = hook_input.conversationId or "default"
     raw_prompt = (hook_input.lastUserInput or "").strip()
 
-    # 1. One-shot Just-In-Time Error Recall immediately after a failed tool execution
     last_err = pop_last_error_flag(store.root_dir, cid)
     if last_err is not None:
         if raw_prompt and not read_prompt_fingerprint(store.root_dir, cid):
             write_prompt_fingerprint(store.root_dir, cid, raw_prompt)
         err_query = f"{last_err.get('tool', '')} {last_err.get('error', '')}".strip()
         if not detect_untrusted_override(err_query)["suspicious"]:
-            matches = store.query_knowledge(
+            from engine.causal_learning import is_workspace_compatible
+
+            raw_matches = store.query_knowledge(
                 keywords=err_query,
                 include_unverified=False,
-                limit=2,
-                increment_usage=True,
+                limit=4,
+                increment_usage=False,
             )
+            matches = [
+                m
+                for m in raw_matches
+                if is_workspace_compatible(
+                    m.environment_scope,
+                    f"{m.title} {m.summary}",
+                    hook_input.workspacePaths,
+                )
+            ][:2]
+            if matches:
+                store.increment_knowledge_usage([m.item_id for m in matches])
         else:
             matches = []
         if matches:
@@ -205,7 +217,6 @@ def handle_pre_invocation(hook_input: Any, store: Any) -> dict[str, Any]:
                 lines.append(f"- {m.title}: {m.summary}")
             return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
 
-    # 2. Once-per-user-prompt context recall (covers workspaceless chats & topic shifts)
     if raw_prompt:
         fp = compute_prompt_fingerprint(raw_prompt)
         if read_prompt_fingerprint(store.root_dir, cid) != fp:
@@ -234,7 +245,6 @@ def handle_pre_tool_use(
 
     active_store = store
     if active_store is None:
-        # Stateless fallback checks safety gates only
         gov = UsageGovernor(store=EvolutionStore())
         if hook_input.toolCall is None:
             return {"decision": "allow"}
@@ -328,6 +338,34 @@ def _maybe_run_periodic_stop_maintenance(store: Any, interval: int = 15) -> bool
     return ran_maintenance
 
 
+def _release_idle_leases_on_stop(
+    hook_input: Any,
+    store: Any,
+    state: Any,
+) -> None:
+    """Release dynamic resource leases held by an idle session or completed child subagent."""
+    if not hook_input.conversationId or not has_subagents_active_flag(store.root_dir):
+        return
+    from engine._models._primitives import RuntimeTaskStatus
+
+    resolved_state = state if state is not None else store.get_session_state(hook_input.conversationId)
+    is_child = bool(resolved_state.parent_conversation_id)
+    if hook_input.fullyIdle or is_child:
+        store.release_session_leases(hook_input.conversationId)
+    if is_child and hook_input.fullyIdle:
+        for p_task in store.list_runtime_tasks(resolved_state.parent_conversation_id):
+            if (
+                p_task.status == RuntimeTaskStatus.RUNNING
+                and (
+                    p_task.child_conversation_id == hook_input.conversationId
+                    or p_task.instance_id == hook_input.conversationId
+                )
+            ):
+                p_task.status = RuntimeTaskStatus.COMPLETED
+                store.save_runtime_task(p_task)
+        store.sync_subagents_active_flag()
+
+
 def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     """Run O(1) incremental transcript analysis, verified outcome attribution, and ENG-TEST-001 guard."""
     from engine.governor import reconcile_running_subagent_tasks
@@ -341,14 +379,16 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     from engine.workflow_evolver import evolve_completed_workflow
 
     if hook_input.terminationReason and hook_input.terminationReason != "NO_TOOL_CALL":
+        _release_idle_leases_on_stop(hook_input, store, None)
         return {}
 
+    state = store.get_session_state(hook_input.conversationId) if hook_input.conversationId else None
     transcript_path = Path(hook_input.transcriptPath) if hook_input.transcriptPath else None
     if transcript_path is None or not transcript_path.exists():
+        _release_idle_leases_on_stop(hook_input, store, state)
         return {}
 
     cid = hook_input.conversationId or "unknown"
-    state = store.get_session_state(hook_input.conversationId) if hook_input.conversationId else None
     if hook_input.conversationId:
         reconcile_running_subagent_tasks(
             store=store,
@@ -362,6 +402,7 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
         last_byte_offset=state.last_transcript_byte_offset if state is not None else 0,
     )
     if not steps:
+        _release_idle_leases_on_stop(hook_input, store, state)
         return {}
 
     info = _inspect_steps(steps, transcript_path=transcript_path)
@@ -380,7 +421,6 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
                     store.record_lesson_outcomes(attributed_ids, succeeded=True)
                 elif final_err or state.consecutive_errors >= 2:
                     store.record_lesson_outcomes(attributed_ids, succeeded=False)
-            # Clear consumed turn injections so conversational follow-ups never double-count
             state.knowledge_reused_ids = []
         store.save_session_state(state)
 
@@ -390,6 +430,7 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
             and not info["edited_code_files"]
             and not info["subagents_used"]
         ):
+            _release_idle_leases_on_stop(hook_input, store, state)
             return {}
 
     analyze_and_record(
@@ -418,24 +459,7 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     )
     auto_crystallize_skill_drafts(store)
     _maybe_run_periodic_stop_maintenance(store)
-
-    if hook_input.conversationId and has_subagents_active_flag(store.root_dir):
-        from engine._models._primitives import RuntimeTaskStatus
-
-        if hook_input.fullyIdle or (state is not None and bool(state.parent_conversation_id)):
-            store.release_session_leases(hook_input.conversationId)
-        if state is not None and state.parent_conversation_id and hook_input.fullyIdle:
-            for p_task in store.list_runtime_tasks(state.parent_conversation_id):
-                if (
-                    p_task.status == RuntimeTaskStatus.RUNNING
-                    and (
-                        p_task.child_conversation_id == hook_input.conversationId
-                        or p_task.instance_id == hook_input.conversationId
-                    )
-                ):
-                    p_task.status = RuntimeTaskStatus.COMPLETED
-                    store.save_runtime_task(p_task)
-            store.sync_subagents_active_flag()
+    _release_idle_leases_on_stop(hook_input, store, state)
 
     if (
         not hook_input.continuationActive
@@ -500,8 +524,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raw_stdin = sys.stdin.read().strip()
 
-    import argparse  # noqa: PLC0415
-    import logging  # noqa: PLC0415
+    import argparse
+    import logging
 
     logger = logging.getLogger(__name__)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
@@ -522,7 +546,6 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps({"decision": "allow"} if args.event == "pre-tool-use" else {}))
         return 0
 
-    # Zero-Pydantic stdlib fast path for high-frequency hook events (skip if already evaluated above)
     if fast_parsed is None:
         try:
             fast_result: dict[str, Any] | None = None
@@ -538,14 +561,13 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, KeyError) as exc:
             logger.warning("Fast hook path fallback for %s: %s", args.event, exc)
 
-    # Lazy-enable site-packages when launched with `python -S` and falling back to Pydantic
     if "site" not in sys.modules:
-        import site  # noqa: PLC0415
+        import site
 
         site.main()
 
     from pydantic import ValidationError
-    import sqlite3  # noqa: PLC0415
+    import sqlite3
     from engine._models._core import HookInput
     from engine.store import EvolutionStore
 

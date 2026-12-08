@@ -28,7 +28,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|invoke_subagent",
+        "matcher": "run_command|invoke_subagent|manage_subagents",
         "hooks": [
           {
             "type": "command",

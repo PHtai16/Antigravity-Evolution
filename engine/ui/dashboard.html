@@ -261,7 +261,7 @@
         const vars = ctx.styles && ctx.styles.variables;
         if (vars && typeof vars === "object") {
           for (const [k, v] of Object.entries(vars)) {
-            if (typeof v === "string") {
+            if (typeof v === "string" && k.startsWith("--")) {
               document.documentElement.style.setProperty(k, v);
             }
           }

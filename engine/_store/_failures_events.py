@@ -203,7 +203,7 @@ class _FailuresEventsMixin:
         include_unverified: bool = True,
     ) -> list[FailurePattern]:
         """Search failure patterns matching keywords across symptoms, technology, or root cause."""
-        from engine.models import FailurePattern  # noqa: PLC0415
+        from engine.models import FailurePattern
         with closing(self._connect()) as conn:
             if include_unverified:
                 rows = conn.execute(
@@ -263,7 +263,7 @@ class _FailuresEventsMixin:
 
     def save_experience(self, record: ExperienceRecord) -> ExperienceRecord:
         """Persist a redacted ExperienceRecord."""
-        from engine.models import ExperienceRecord  # noqa: PLC0415
+        from engine.models import ExperienceRecord
         sanitized = ExperienceRecord.model_validate(redact_data(record.model_dump()))
         with closing(self._connect()) as conn, conn:
             conn.execute(
@@ -301,7 +301,7 @@ class _FailuresEventsMixin:
         payload: dict[str, Any] | None = None,
     ) -> LearningEvent:
         """Record a local learning event without triggering any AI call."""
-        from engine.models import LearningEvent  # noqa: PLC0415
+        from engine.models import LearningEvent
         event = LearningEvent(
             event_id=f"ev-{uuid.uuid4().hex[:10]}",
             conversation_id=conversation_id or "unknown",
@@ -327,7 +327,7 @@ class _FailuresEventsMixin:
 
     def list_unprocessed_events(self, limit: int = 50) -> list[LearningEvent]:
         """Return queued local learning events that have not yet been aggregated."""
-        from engine.models import LearningEvent  # noqa: PLC0415
+        from engine.models import LearningEvent
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM learning_events WHERE processed = 0 ORDER BY created_at ASC LIMIT ?",

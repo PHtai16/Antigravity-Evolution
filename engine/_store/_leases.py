@@ -171,20 +171,28 @@ class _ResourceLeasesMixin:
                     still_running = conn.execute(
                         """
                         SELECT 1 FROM runtime_tasks
-                        WHERE task_json LIKE ?
+                        WHERE conversation_id != ?
+                          AND (
+                              json_extract(task_json, '$.child_conversation_id') = ?
+                              OR json_extract(task_json, '$.instance_id') = ?
+                          )
                           AND status = 'running'
                         LIMIT 1
                         """,
-                        (f'%"{holder_cid}"%',),
+                        (holder_cid, holder_cid, holder_cid),
                     ).fetchone()
                     finished_task = conn.execute(
                         """
                         SELECT 1 FROM runtime_tasks
-                        WHERE task_json LIKE ?
+                        WHERE conversation_id != ?
+                          AND (
+                              json_extract(task_json, '$.child_conversation_id') = ?
+                              OR json_extract(task_json, '$.instance_id') = ?
+                          )
                           AND status IN ('completed', 'failed', 'canceled')
                         LIMIT 1
                         """,
-                        (f'%"{holder_cid}"%',),
+                        (holder_cid, holder_cid, holder_cid),
                     ).fetchone()
                     if finished_task is not None and still_running is None:
                         conn.execute(

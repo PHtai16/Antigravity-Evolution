@@ -201,7 +201,7 @@ def migrate_legacy_knowledge_v3(
     Returns:
         Migration report dictionary with counts and categorized item IDs.
     """
-    from engine.causal_learning import compute_environment_fit, evaluate_causal_link, inspect_command_integrity, sanitize_instruction_text  # noqa: PLC0415
+    from engine.causal_learning import compute_environment_fit, evaluate_causal_link, inspect_command_integrity, sanitize_instruction_text
     with closing(self._connect()) as conn:
         rows = conn.execute("SELECT * FROM knowledge_items ORDER BY created_at ASC").fetchall()
         f_rows = conn.execute("SELECT * FROM failure_patterns").fetchall()
@@ -325,7 +325,6 @@ def migrate_legacy_knowledge_v3(
         sum_rec = m_when.group(3).strip() if m_when else ""
         candidate_rec = full_rec or sum_rec
 
-        # Check truncation on BOTH content recovery and summary recovery
         rec_integrity = inspect_command_integrity(candidate_rec)
         sum_integrity = inspect_command_integrity(sum_rec) if sum_rec else rec_integrity
         summary_sliced_content = bool(
@@ -337,7 +336,6 @@ def migrate_legacy_knowledge_v3(
             and re.search(r"[A-Za-z0-9_\\/-]$", full_rec)
         )
 
-        # If full_rec in content is itself truncated (>=199 legacy slice or integrity failure), quarantine!
         if legacy_200_slice or not rec_integrity.is_complete or (not full_rec and not sum_integrity.is_complete):
             counts["quarantined_truncated"] += 1
             details["quarantined_truncated"].append(item.item_id)
@@ -356,7 +354,6 @@ def migrate_legacy_knowledge_v3(
                 )
             continue
 
-        # Evaluate genuine causal evidence using v3.0 engine
         has_tests = "automated tests passing" in item.verification_evidence.lower()
         assessment = evaluate_causal_link(
             tool_name=tool_name,
@@ -402,8 +399,7 @@ def migrate_legacy_knowledge_v3(
                     )
             continue
 
-        # Deduplicate normalized causal signatures
-        from engine.transcript_analyzer import normalize_causal_pattern  # noqa: PLC0415
+        from engine.transcript_analyzer import normalize_causal_pattern
 
         norm_sig = (
             f"{tool_name}::{normalize_causal_pattern(failed_act)[:120]}::"
@@ -435,7 +431,6 @@ def migrate_legacy_knowledge_v3(
             item.confidence = assessment.pattern_confidence
             item.verification_score = assessment.verification_score
             item.environment_fit = compute_environment_fit(item.tech_context)
-            # If summary had sliced [:110] off an untruncated content recovery (<198 chars), restore exact recorded full_rec without guessing
             if summary_sliced_content and full_rec and len(full_rec) < 198:
                 item.summary = (
                     f"When `{failed_act}` fails with `{err_symp}`, use `{full_rec}`."
@@ -450,7 +445,6 @@ def migrate_legacy_knowledge_v3(
                 reason="; ".join(assessment.evidence_reasons),
             )
 
-    # Audit failure_patterns for generic non-diagnostic symptoms (e.g. `Command exited with code 1 -> uvicorn`)
     generic_exit_re = re.compile(r"^(?:Command exited with code \d+\.?|Exit \d+:\s*)$", re.IGNORECASE)
     demoted_fids: list[str] = []
     for f_row in f_rows:
@@ -478,7 +472,6 @@ def migrate_legacy_knowledge_v3(
                 [(CauseCertainty.UNVERIFIED.value, fid) for fid in demoted_fids],
             )
 
-    # Audit draft skills in skill_registry for truncated procedure steps (`use Ge`, `use $b`, `use py`)
     for spec in self.list_skill_specs():
         if spec.status in {SkillLifecycleStatus.DEPRECATED, SkillLifecycleStatus.ROLLED_BACK}:
             continue
@@ -502,7 +495,7 @@ def migrate_legacy_knowledge_v3(
                     change_reason="v3.0 audit quarantined truncated procedure commands",
                 )
                 if updated_sk.skill_path and Path(updated_sk.skill_path).exists():
-                    from engine.skill_factory import render_skill_markdown  # noqa: PLC0415
+                    from engine.skill_factory import render_skill_markdown
 
                     Path(updated_sk.skill_path).write_text(
                         render_skill_markdown(updated_sk),
@@ -536,8 +529,8 @@ def optimize_knowledge_and_failures_v3_1(
     3. Deduplicates near-identical `confirmed`/`probable` failure patterns and replaces
        repo-hardcoded `rg` failure hints with a clean workspace-agnostic resolution.
     """
-    from engine.models import FailurePattern, KnowledgeItem  # noqa: PLC0415
-    from engine.causal_learning import infer_workspace_scope, sanitize_instruction_text  # noqa: PLC0415
+    from engine.models import FailurePattern, KnowledgeItem
+    from engine.causal_learning import infer_workspace_scope, sanitize_instruction_text
     with closing(self._connect()) as conn:
         k_rows = conn.execute(
             "SELECT * FROM knowledge_items WHERE status IN (?, ?, ?)",

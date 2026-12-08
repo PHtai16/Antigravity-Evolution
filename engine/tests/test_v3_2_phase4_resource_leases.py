@@ -15,6 +15,9 @@ from engine.models import (
     HookToolCall,
     LeaseMode,
     LeaseStatus,
+    ModelTier,
+    RuntimeTaskNode,
+    RuntimeTaskStatus,
 )
 from engine.store import CURRENT_SCHEMA_VERSION, EvolutionStore, normalize_lease_path
 
@@ -225,3 +228,97 @@ def test_multithreaded_concurrent_begin_immediate_lease_contention(tmp_path: Pat
     conflicts = store.list_resource_conflicts(parent_conversation_id="parent-race")
     assert len(active) == 1
     assert len(conflicts) == 5
+
+
+def test_parent_lease_preserved_read_upgrade_guarded_and_early_stop_releases_leases(
+    tmp_path: Path,
+) -> None:
+    """Verify parent leases survive child completion, READ->WRITE upgrade checks peers, and idle Stop releases."""
+    store = EvolutionStore(root_dir=tmp_path / "edge-lease-store")
+    parent_file = str(tmp_path / "coordinator_owned.py")
+
+    store.save_runtime_task(
+        RuntimeTaskNode(
+            task_id="rt-child-done",
+            conversation_id="conv-parent",
+            title="Completed child worker",
+            agent_role="software-developer",
+            instance_id="conv-child-done",
+            child_conversation_id="conv-child-done",
+            model_tier=ModelTier.STRONG,
+            status=RuntimeTaskStatus.COMPLETED,
+        )
+    )
+    store.save_runtime_task(
+        RuntimeTaskNode(
+            task_id="rt-child-pending",
+            conversation_id="conv-parent",
+            title="Pending downstream QA worker",
+            agent_role="qa-engineer",
+            instance_id="conv-child-pending",
+            child_conversation_id="conv-child-pending",
+            model_tier=ModelTier.FLASH,
+            status=RuntimeTaskStatus.PENDING,
+        )
+    )
+
+    p_lock = store.acquire_resource_lease(
+        resource_path=parent_file,
+        conversation_id="conv-parent",
+        parent_conversation_id="conv-parent",
+        agent_role="main-coordinator",
+        lease_mode=LeaseMode.WRITE,
+    )
+    assert p_lock.granted is True
+
+    steal_attempt = store.acquire_resource_lease(
+        resource_path=parent_file,
+        conversation_id="conv-other-sibling",
+        parent_conversation_id="conv-parent",
+        agent_role="software-developer",
+        lease_mode=LeaseMode.WRITE,
+    )
+    assert steal_attempt.granted is False
+
+    orphan_file = str(tmp_path / "child_orphan.py")
+    c_lock = store.acquire_resource_lease(
+        resource_path=orphan_file,
+        conversation_id="conv-child-done",
+        parent_conversation_id="conv-parent",
+        agent_role="software-developer",
+        lease_mode=LeaseMode.WRITE,
+    )
+    assert c_lock.granted is True
+    parent_reclaim = store.acquire_resource_lease(
+        resource_path=orphan_file,
+        conversation_id="conv-parent",
+        parent_conversation_id="conv-parent",
+        agent_role="main-coordinator",
+        lease_mode=LeaseMode.WRITE,
+    )
+    assert parent_reclaim.granted is True
+
+    upgrade_file = str(tmp_path / "upgrade_target.py")
+    assert store.acquire_resource_lease(upgrade_file, "reader-a", lease_mode=LeaseMode.READ).granted is True
+    assert store.acquire_resource_lease(upgrade_file, "reader-b", lease_mode=LeaseMode.READ).granted is True
+    denied_upg = store.acquire_resource_lease(upgrade_file, "reader-a", lease_mode=LeaseMode.WRITE)
+    assert denied_upg.granted is False
+    store.release_session_leases("reader-b")
+    allowed_upg = store.acquire_resource_lease(upgrade_file, "reader-a", lease_mode=LeaseMode.WRITE)
+    assert allowed_upg.granted is True
+    assert allowed_upg.lease is not None
+    assert allowed_upg.lease.lease_mode == LeaseMode.WRITE
+
+    empty_transcript = tmp_path / "empty.jsonl"
+    empty_transcript.write_text("", encoding="utf-8")
+    hooks_runner.handle_stop(
+        HookInput(
+            conversationId="reader-a",
+            transcriptPath=str(empty_transcript),
+            terminationReason="NO_TOOL_CALL",
+            fullyIdle=True,
+        ),
+        store,
+    )
+    assert [x for x in store.list_active_leases() if x.conversation_id == "reader-a"] == []
+

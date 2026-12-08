@@ -1,14 +1,14 @@
 {
   "name": "antigravity-evolution",
   "displayName": "Antigravity Evolution",
-  "version": "3.1.0",
-  "description": "Multi-agent governance v3.1: intake clarification & challenge gate, workspace-scoped causal learning, canonical skill router, hook subagent lifecycle, O(1) incremental Stop, and Side Pane MCP App dashboard.",
+  "version": "3.2.0",
+  "description": "Autonomous self-evolving multi-agent governance v3.2: Socratic clarification gate, lazy PEP 562 store, atomic SQLite subagent file leases, autonomous workflow optimization & skill crystallization, unified telemetry ledger, and Side Pane MCP App controls.",
   "author": "PHtai16",
   "homepage": "https://github.com/PHtai16/Antigravity-Evolution",
   "repository": "https://github.com/PHtai16/Antigravity-Evolution",
   "suggestedPrompts": [
-    "Orchestrate a multi-agent plan, implementation, and independent QA review for this task",
-    "Audit my recent workflow performance, failure patterns, and draft skills",
+    "Orchestrate a multi-agent plan, parallel implementation, and independent QA/Security review for this task",
+    "Open the Evolution Side Pane to inspect verified lessons, skill drafts, and context profile controls",
     "Search verified knowledge and run an ENG-TEST-001 test-first check"
   ]
 }

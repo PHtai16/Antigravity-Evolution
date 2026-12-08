@@ -118,7 +118,7 @@ class _ProposalsAuditMixin:
     @staticmethod
     def _row_to_proposal(row: sqlite3.Row) -> ImprovementProposal:
         """Convert a SQLite improvement_proposals row into ImprovementProposal."""
-        from engine.models import ImprovementProposal  # noqa: PLC0415
+        from engine.models import ImprovementProposal
         keys = set(row.keys())
         return ImprovementProposal(
             proposal_id=row["proposal_id"],
@@ -193,7 +193,7 @@ class _ProposalsAuditMixin:
 
     def save_proposal(self, proposal: ImprovementProposal) -> ImprovementProposal:
         """Persist an ImprovementProposal atomically, preserving decisions and detecting stale approvals."""
-        from engine.models import ImprovementProposal  # noqa: PLC0415
+        from engine.models import ImprovementProposal
         sanitized = ImprovementProposal.model_validate(redact_data(proposal.model_dump()))
         with closing(self._connect()) as conn:
             conn.isolation_level = None
@@ -210,7 +210,6 @@ class _ProposalsAuditMixin:
                     (sanitized.proposal_id,),
                 ).fetchone()
                 if existing is None:
-                    # Brand-new proposals cannot bypass update_proposal_status with pre-approved status
                     sanitized.status = "proposed"
                     sanitized.approved_content_hash = ""
                     sanitized.approved_by = ""
@@ -223,7 +222,6 @@ class _ProposalsAuditMixin:
                         and prev_hash
                         and prev_hash != content_hash
                     ):
-                        # Content changed after approval -> invalidate stale approval automatically
                         sanitized.status = "proposed"
                         sanitized.approved_content_hash = ""
                         sanitized.approved_by = ""
@@ -251,7 +249,7 @@ class _ProposalsAuditMixin:
         expected_content_hash: str = "",
     ) -> ImprovementProposal:
         """Atomically transition an ImprovementProposal with anti-self-approval and audit trail."""
-        from engine.models import ApprovalAuditRecord  # noqa: PLC0415
+        from engine.models import ApprovalAuditRecord
         allowed = {"proposed", "approved", "rejected", "deployed", "rolled_back"}
         if new_status not in allowed:
             raise ValueError(f"Unsupported proposal status: {new_status!r}")
@@ -335,7 +333,7 @@ class _ProposalsAuditMixin:
 
     def list_approval_audits(self, proposal_id: str = "") -> list[ApprovalAuditRecord]:
         """Return immutable approval/rejection audit records newest first."""
-        from engine.models import ApprovalAuditRecord  # noqa: PLC0415
+        from engine.models import ApprovalAuditRecord
         with closing(self._connect()) as conn:
             if proposal_id:
                 rows = conn.execute(
@@ -370,7 +368,7 @@ class _ProposalsAuditMixin:
 
     def _record_rollback_audit(self, record: RollbackAuditRecord) -> RollbackAuditRecord:
         """Persist an immutable RollbackAuditRecord."""
-        from engine.models import RollbackAuditRecord  # noqa: PLC0415
+        from engine.models import RollbackAuditRecord
         sanitized = RollbackAuditRecord.model_validate(redact_data(record.model_dump()))
         with closing(self._connect()) as conn, conn:
             conn.execute(
@@ -397,7 +395,7 @@ class _ProposalsAuditMixin:
 
     def list_rollback_audits(self) -> list[RollbackAuditRecord]:
         """Return recorded rollback audits newest first."""
-        from engine.models import RollbackAuditRecord  # noqa: PLC0415
+        from engine.models import RollbackAuditRecord
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM rollback_audit ORDER BY created_at DESC").fetchall()
         return [

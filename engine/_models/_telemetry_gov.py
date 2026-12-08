@@ -26,6 +26,7 @@ from engine._models._primitives import (
     SkillLifecycleStatus,
     TaskComplexity,
     TaskLifecycleStage,
+    TelemetryRecordKind,
     UsageSource,
     VerificationLevel,
 )
@@ -407,5 +408,55 @@ class LeaseAcquisitionOutcome(BaseModel):
     lease: ResourceLease | None = None
     conflict: ResourceConflict | None = None
     reason: str = ""
+
+
+class TelemetryLedgerEntry(BaseModel):
+    """Unified non-destructive event-typed telemetry row preserving all 3 legacy event semantics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ledger_id: str
+    record_kind: TelemetryRecordKind
+    legacy_source_table: str
+    legacy_source_id: str
+    conversation_id: str
+    task_id: str = ""
+    agent_name: str
+    model_name: str = ""
+    requested_model: str = "UNKNOWN"
+    resolved_model: str = "UNKNOWN"
+    actual_execution_model: str = "UNKNOWN"
+    provider: str = "antigravity"
+    skill_name: str = ""
+    workflow_phase: str = ""
+    task_category: str = ""
+    token_source: UsageSource = UsageSource.UNAVAILABLE
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    cached_input_tokens: int | None = Field(default=None, ge=0)
+    cache_read_tokens: int | None = Field(default=None, ge=0)
+    cache_write_tokens: int | None = Field(default=None, ge=0)
+    model_calls: int = Field(default=0, ge=0)
+    subagent_calls: int = Field(default=0, ge=0)
+    step_count: int = Field(default=0, ge=0)
+    retry_count: int = Field(default=0, ge=0)
+    error_count: int = Field(default=0, ge=0)
+    duplicate_reads: int = Field(default=0, ge=0)
+    loop_count: int = Field(default=0, ge=0)
+    local_ops: int = Field(default=0, ge=0)
+    knowledge_reused: int = Field(default=0, ge=0)
+    context_bytes: int = Field(default=0, ge=0)
+    duration_seconds: float | None = Field(default=None, ge=0.0)
+    succeeded: bool | None = None
+    test_passed: bool | None = None
+    qa_rejected: bool = False
+    status: str = ""
+    estimated_cost_usd: float | None = Field(default=None, ge=0.0)
+    actual_cost: float | None = Field(default=None, ge=0.0)
+    notes: str = ""
+    start_time: str = ""
+    end_time: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
 
 

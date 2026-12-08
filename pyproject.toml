@@ -1,7 +1,7 @@
 [project]
 name = "antigravity-evolution"
-version = "3.1.0"
-description = "Multi-agent governance v3.1: intake clarification gate, workspace-scoped causal learning, canonical skill router, subagent hook lifecycle, and O(1) incremental Stop."
+version = "3.2.0"
+description = "Autonomous self-evolving multi-agent governance v3.2: Socratic clarification gate, lazy PEP 562 store, atomic SQLite subagent file leases, autonomous workflow optimization, and Side Pane MCP App controls."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

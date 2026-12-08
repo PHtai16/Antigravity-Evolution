@@ -73,9 +73,7 @@ class SkillEcosystemReport(BaseModel):
     consolidation_plan: list[dict[str, str]] = Field(default_factory=list)
 
 
-# Content-verified canonical cluster rules (derived from reading actual SKILL.md bodies)
 _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
-    # Code Review & Ponytail suite (6 slots -> 2 canonical skills: `code-review-and-quality` + `ponytail`)
     "code-review-and-quality": (
         "code-review",
         SkillDisposition.KEEP,
@@ -118,7 +116,6 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "ponytail",
         "One-shot help reference for ponytail levels; fold into ponytail/SKILL.md.",
     ),
-    # Network cluster
     "network-troubleshooting": (
         "network-troubleshooting",
         SkillDisposition.KEEP,
@@ -155,7 +152,6 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "nea-multi-floor-deploy",
         "Specialized DAG-ordered multi-floor Camera/NVR/Wi-Fi switch deployment via NEA MCP.",
     ),
-    # Architecture & API Design cluster
     "api-and-interface-design": (
         "architecture-design",
         SkillDisposition.KEEP,
@@ -174,7 +170,6 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "architecture",
         "42-line high-level checklist already referenced directly by `architecture` line 25; merge as reference under `architecture`.",
     ),
-    # Playwright & Browser Testing cluster
     "webapp-testing": (
         "browser-playwright",
         SkillDisposition.KEEP,
@@ -187,7 +182,6 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "webapp-testing",
         "Overlaps E2E Playwright testing (`webapp-testing`) and live browser interaction (built-in `browser` subagent) while relying on external `playwright-cli` wrapper.",
     ),
-    # Web Research cluster
     "deep-research": (
         "web-research",
         SkillDisposition.KEEP,
@@ -200,7 +194,6 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "deep-research",
         "Single-URL doc/version lookup can run directly via built-in `search_web` or `researcher` subagent; move Jina extraction helper to reference script.",
     ),
-    # Office / Word / Data / Frontend / Skill-authoring consolidation
     "office-document-creator": (
         "office-docs",
         SkillDisposition.KEEP,
@@ -291,7 +284,6 @@ _CANONICAL_CLUSTER_RULES: dict[str, tuple[str, SkillDisposition, str, str]] = {
         "test-first-governance",
         "Overlaps ENG-TEST-001 (`test-first-governance`) and Verification Engine (`cli.py verify-gate`); fold Excel formula checks into office-document-creator.",
     ),
-    # Optional domain plugins / niche skills recommended to toggle off when inactive
     "accessibility-review": (
         "design-playbooks",
         SkillDisposition.DISABLE,
@@ -435,12 +427,10 @@ def _check_broken_markdown_refs(skill_md_path: Path, markdown_text: str) -> list
         raw_target = match.group(1).strip()
         if not raw_target or raw_target.startswith(("#", "http://", "https://", "file://", "mailto:", "customization:", "conversation:")):
             continue
-        # Strip optional markdown link title `[label](path.md "Title")`
         without_title = re.split(r'\s+["\']', raw_target, maxsplit=1)[0].strip().strip("\"'")
         clean_rel = without_title.split("#", 1)[0].split("?", 1)[0].strip()
         if not clean_rel or clean_rel.startswith("<") or "$" in clean_rel:
             continue
-        # Block Windows UNC (`\\host\share`, `//host/share`), root paths, and drive letters (`C:...`)
         if clean_rel.startswith(("/", "\\")) or ":" in clean_rel:
             broken.append(f"unsafe_external_ref:{clean_rel}")
             continue
@@ -637,7 +627,6 @@ def audit_skill_ecosystem(
             )
         )
 
-    # Back-populate overlap_peers for active clustered skills
     overlap_clusters = {k: sorted(v) for k, v in clusters.items() if len(v) > 1}
     for entry in entries:
         if entry.active_in_runtime and entry.overlap_cluster in clusters:
@@ -717,7 +706,6 @@ def discover_skills_for_task(
     for entry in by_name.values():
         if entry.broken_references:
             continue
-        # Redirect non-KEEP overlapping skills to their canonical target if active
         candidate = entry
         if entry.disposition in {SkillDisposition.MERGE, SkillDisposition.REPLACE, SkillDisposition.ARCHIVE}:
             if entry.canonical_target and entry.canonical_target in by_name:

@@ -93,7 +93,6 @@ def test_top_level_import_graph_has_zero_circular_dependencies() -> None:
         tree = ast.parse(pf.read_text(encoding="utf-8"), filename=str(pf))
         top_deps: set[str] = set()
         for node in tree.body:
-            # Skip TYPE_CHECKING blocks and function/class bodies (lazy runtime imports)
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name.startswith("engine"):

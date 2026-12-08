@@ -17,6 +17,7 @@ from engine._models._primitives import (
 )
 from engine._store._helpers import (
     _GENERIC_META_TERMS,
+    _RETIRED_OR_BLOCKED_STATUSES,
     _extract_search_terms,
     _sanitize_slug,
 )
@@ -253,6 +254,15 @@ def evolve_completed_workflow(
             "skill_id": None,
             "optimized": False,
             "sessions_count": 1,
+        }
+
+    if existing.status.value in _RETIRED_OR_BLOCKED_STATUSES:
+        return {
+            "action": "skipped_retired_workflow",
+            "item_id": item_id,
+            "skill_id": None,
+            "optimized": False,
+            "sessions_count": 0,
         }
 
     prev_steps, prev_retries, prev_sessions, prev_proc = _parse_workflow_metadata(existing.content)

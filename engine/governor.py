@@ -220,7 +220,6 @@ class UsageGovernor:
         workspace_mode = str(args.get("Workspace", "inherit")).strip().lower()
         prompt_text = f"{args.get('Role', '')} {args.get('Prompt', '')}".strip()
 
-        # Prevent confused-deputy delegation bypassing HUMAN-APPROVAL-001 via subagent
         if (
             _shared_check_safety_gates("run_command", {"CommandLine": prompt_text}) is not None
             or _PROTECTED_DELEGATION_PROMPT_RE.search(prompt_text)
@@ -266,7 +265,6 @@ class UsageGovernor:
                 ),
             }
 
-        # Enforce disjoint file ownership across concurrent writer subagents sharing parent workspace
         if role in _PARALLEL_SHARDABLE_ROLES and workspace_mode == "inherit" and state.subagent_owned_paths:
             candidate_paths = set(extract_owned_paths_from_prompt(prompt_text))
             if candidate_paths:
@@ -315,8 +313,6 @@ class UsageGovernor:
             cleaned_raw_model or "omitted",
         )
 
-        # Lightweight tasks requiring flash/flash_lite MUST pass explicit Model directly
-        # because Antigravity binds subagent model from the original call (not PreToolUse overwrite).
         if (
             (not cleaned_raw_model or cleaned_raw_model == "inherit")
             and decision.recommended_model in {ModelTier.FLASH, ModelTier.FLASH_LITE}
@@ -352,7 +348,6 @@ class UsageGovernor:
                     ),
                 }
 
-        # Reject explicit downgrade below capability floor (never allow weak model on complex/security/arch tasks)
         if (
             requested_tier is not None
             and _MODEL_TIER_RANK[requested_tier] < _MODEL_TIER_RANK[decision.recommended_model]
@@ -513,7 +508,7 @@ class UsageGovernor:
                 if owned and ws_mode == "inherit":
                     state.subagent_owned_paths[child_cid] = owned
 
-                from engine.models import RuntimeTaskNode  # noqa: PLC0415
+                from engine.models import RuntimeTaskNode
 
                 req_tier = _parse_model_tier(str(args.get("Model", ""))) or ModelTier.STRONG
                 self.store.save_runtime_task(
@@ -606,7 +601,7 @@ class UsageGovernor:
 
     def generate_usage_report(self) -> UsageReport:
         """Build an honest usage report from recorded UsageRecords and AgentMetricRecords."""
-        from engine.models import UsageReport  # noqa: PLC0415
+        from engine.models import UsageReport
 
         usage_rows = self.store.list_usage()
         agent_stats = self.store.get_agent_stats()

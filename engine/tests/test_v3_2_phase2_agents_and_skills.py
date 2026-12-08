@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import shutil
 
 import pytest
 
@@ -79,21 +78,18 @@ def test_agent_and_skill_archive_restore_roundtrip_on_isolated_plugin_copy(
     (fake_plugin / "skills_archived" / "continuous-learning").mkdir(parents=True)
 
     for core_name in CORE_ACTIVE_SUBAGENTS:
-        (fake_plugin / "agents" / f"{core_name}.md").write_text(f"# {core_name}\n", encoding="utf-8")
-    (fake_plugin / "agents_archived" / "planner-architect.md").write_text("# architect\n", encoding="utf-8")
-    (fake_plugin / "agents_archived" / "network-engineer.md").write_text("# network\n", encoding="utf-8")
-    (fake_plugin / "skills" / "evolution-ops" / "SKILL.md").write_text("# ops\n", encoding="utf-8")
-    (fake_plugin / "skills_archived" / "continuous-learning" / "SKILL.md").write_text("# cl\n", encoding="utf-8")
+        (fake_plugin / "agents" / f"{core_name}.md").write_text(f"{core_name}\n", encoding="utf-8")
+    (fake_plugin / "agents_archived" / "planner-architect.md").write_text("architect\n", encoding="utf-8")
+    (fake_plugin / "agents_archived" / "network-engineer.md").write_text("network\n", encoding="utf-8")
+    (fake_plugin / "skills" / "evolution-ops" / "SKILL.md").write_text("ops\n", encoding="utf-8")
+    (fake_plugin / "skills_archived" / "continuous-learning" / "SKILL.md").write_text("cl\n", encoding="utf-8")
 
-    # Core role cannot be archived without force=True
     with pytest.raises(ValueError, match="core active roles"):
         archive_plugin_agent("qa-engineer", plugin_root=fake_plugin)
 
-    # Path traversal rejected
     with pytest.raises(ValueError, match="Invalid component slug"):
         restore_plugin_agent("../evil", plugin_root=fake_plugin)
 
-    # Restore 1 archived agent -> active count increases to 4, then archive it back -> 3
     res_one = restore_plugin_agent("planner-architect", plugin_root=fake_plugin)
     assert res_one["restored"] == ["planner-architect"]
     assert (fake_plugin / "agents" / "planner-architect.md").exists()
@@ -103,7 +99,6 @@ def test_agent_and_skill_archive_restore_roundtrip_on_isolated_plugin_copy(
     assert not (fake_plugin / "agents" / "planner-architect.md").exists()
     assert (fake_plugin / "agents_archived" / "planner-architect.md").exists()
 
-    # Restore all agents & skills
     res_all = restore_plugin_agent(restore_all=True, plugin_root=fake_plugin)
     assert set(res_all["restored"]) == {"planner-architect", "network-engineer"}
 
@@ -120,7 +115,7 @@ def test_router_hint_only_advertises_currently_active_subagents(
     fake_plugin = tmp_path / "router-plugin"
     (fake_plugin / "agents").mkdir(parents=True)
     for core_name in CORE_ACTIVE_SUBAGENTS:
-        (fake_plugin / "agents" / f"{core_name}.md").write_text(f"# {core_name}\n", encoding="utf-8")
+        (fake_plugin / "agents" / f"{core_name}.md").write_text(f"{core_name}\n", encoding="utf-8")
 
     logical_assignments = [
         AgentAssignment(agent_role="planner-architect", instance_id="pa-1", model_tier=ModelTier.STRONG),
@@ -139,7 +134,6 @@ def test_router_hint_only_advertises_currently_active_subagents(
         ("security-reviewer", "strong"),
     ]
 
-    # Live PreInvocation on multi-agent prompt must NOT emit archived 'planner-architect' or 'network-engineer'
     store = EvolutionStore(root_dir=tmp_path / "p2-store")
     out = hooks_runner.handle_pre_invocation(
         HookInput(
@@ -158,7 +152,6 @@ def test_router_hint_only_advertises_currently_active_subagents(
     assert "network-engineer(" not in msg
     assert "software-developer(" in msg
 
-    # Verify CLI agent-list command outputs valid JSON
     assert cli.main(["--store-dir", str(tmp_path / "p2-store"), "agent-list"]) == 0
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["active_count"] == 3

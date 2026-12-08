@@ -1,4 +1,4 @@
-# Antigravity Evolution (`v3.2`)
+# Antigravity Evolution (`v3.2.0`)
 
 Multi-agent orchestration, self-evolving causal learning, and zero-sloppiness engineering governance for Google Antigravity (`2.0+`).
 
@@ -17,7 +17,14 @@ Antigravity Evolution sinh ra để từ **một prompt yêu cầu đơn giản*
 
 ---
 
-## Key Capabilities (`v3.2`)
+## Key Capabilities (`v3.2.0`)
+
+- **Autonomous Self-Evolving Architecture (`v3.2.0`)**:
+  - **64% Faster Cold Store & Lazy PEP 562 Models**: Modular `engine/_store/` mixins and deferred Pydantic compilation (`engine/_models/`) cut `EvolutionStore` cold startup from `491 ms` to `175 ms` (`p50`) while preserving `~114 ms` `python -S` fast-path hooks.
+  - **Atomic SQLite Dynamic Subagent Resource Leases (`Schema v8`)**: `BEGIN IMMEDIATE` `resource_leases` and `resource_conflicts` gated behind `.guard_flags/subagents_active.flag` (`0 ms` single-agent cost) prevent concurrent sibling file-overwrite races, auto-expire stale TTL locks, and release on subagent `Stop`.
+  - **Autonomous Workflow Optimization & Recurring Skill Crystallization (`engine/workflow_evolver.py`)**: Compares repeated verified multi-step tasks across sessions, upgrades `WORKFLOW` playbooks when cleaner execution paths succeed, and automatically drafts 12-section `SKILL.md` proposals after `>= 2` verified sessions.
+  - **100% Autonomous Operation & Side Pane `Controls`**: Periodic `Stop` hygiene auto-refreshes staleness and conflicts without manual CLI calls, while the Side Pane `Evolution` MCP App exposes app-only (`0` LLM tool bloat) controls to toggle archived subagents and switch `Coding` / `Network` / `Full` context profiles with automatic `config.json` backups.
+  - **Unified Non-Destructive Telemetry Ledger**: Synchronizes `AGENT_PERFORMANCE` (`agent_metrics`), `RESOURCE_CONSUMPTION` (`usage_records`), and `PHASE_COST_ATTRIBUTION` (`cost_ledger`) into `telemetry_ledger` with 100% row and token reconciliation.
 
 - **Intake Clarification & Socratic Challenge Gate (`v3.1.0`)**: Detects underspecified initial requests or risky architectural assumptions (`skip test`, `no backup`, hardcoded secrets) without falsely blocking follow-up commands in active threads, guiding the agent to inspect at most 2–3 files, push back on weak trade-offs, and resolve ambiguity via `ask_question` before mutating code.
 - **Workspace-Scoped Retrieval, Unicode Tokenization & Rule Generalization (`v3.1.0`)**: Locks repo-specific lessons to `repo:<slug>` so project paths never leak into unrelated or workspaceless sessions, tokenizes Unicode/Vietnamese prompts without slicing diacritics, verifies tool-domain execution before incrementing `helpful_count`, and consolidates multi-repo OS fixes via `cli.py optimize-v3-1`.
@@ -52,10 +59,11 @@ antigravity-evolution/
 ├── skills/
 │   └── evolution-ops/       # Unified operational playbook
 ├── skills_archived/         # 6 preserved legacy governance skills restorable via skill-restore
-└── engine/                  # Core Python 3.10+ runtime & test suite (Schema v6, modularized)
+└── engine/                  # Core Python 3.10+ runtime & test suite (Schema v8, modularized)
     ├── _models/             # Lazy-loaded PEP 562 Pydantic domain submodules
-    ├── _store/              # Modular SQLite v6 WAL store mixins
-    ├── agent_registry.py    # Subagent & skill archive/restore manager
+    ├── _store/              # Modular SQLite v8 WAL store mixins (including _leases.py & unified ledger)
+    ├── agent_registry.py    # Subagent, skill & context profile lifecycle manager
+    ├── workflow_evolver.py  # Autonomous cross-session workflow optimizer & skill crystallizer
     ├── migrations_legacy.py # Lazy-loaded historical store migrations
     ├── cli_runner.py        # Lazy-loaded ManagedCLIRunner
     ├── causal_learning.py   # Failure taxonomy, causal evidence verifier & truncation guard
@@ -100,9 +108,9 @@ antigravity-evolution/
 
 ---
 
-## CLI Quick Reference
+## Optional Offline Maintenance & Emergency Backup CLI
 
-Run commands from the plugin root (`~/.gemini/config/plugins/antigravity-evolution`):
+Normal daily operation runs **100% automatically** through lifecycle hooks and the Side Pane `Evolution` dashboard (`evolution_open_dashboard`). Use `engine/cli.py` only for offline batch diagnostics or emergency WAL backups from `~/.gemini/config/plugins/antigravity-evolution`:
 
 ```bash
 # Causal learning audit, non-destructive v3 migration & effectiveness metrics

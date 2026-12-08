@@ -96,9 +96,9 @@ class _KnowledgeStoreMixin:
     @staticmethod
     def _sanitize_knowledge(item: KnowledgeItem) -> KnowledgeItem:
         """Return a redacted, UUID-stripped, truncation-checked copy of a KnowledgeItem."""
-        from engine.models import KnowledgeItem  # noqa: PLC0415
-        from engine.causal_learning import extract_embedded_recovery_command, inspect_command_integrity, sanitize_instruction_text  # noqa: PLC0415
-        from engine.guards_core import detect_untrusted_override  # noqa: PLC0415
+        from engine.models import KnowledgeItem
+        from engine.causal_learning import extract_embedded_recovery_command, inspect_command_integrity, sanitize_instruction_text
+        from engine.guards_core import detect_untrusted_override
         preserved_session_id = item.source_session_id
         if not preserved_session_id:
             ev_uuid = re.search(
@@ -120,7 +120,6 @@ class _KnowledgeStoreMixin:
 
         sanitized = KnowledgeItem.model_validate(payload)
 
-        # Enforce prompt-injection / untrusted override quarantine before storage or context injection
         override_scan = detect_untrusted_override(
             f"{sanitized.title}\n{sanitized.summary}\n{sanitized.content}"
         )
@@ -136,7 +135,6 @@ class _KnowledgeStoreMixin:
             )
             sanitized.known_limitations = f"{sanitized.known_limitations}; {inj_note}".strip("; ")
 
-        # Enforce hard invariant: recovery instructions with truncated commands are QUARANTINED
         embedded_cmd = extract_embedded_recovery_command(sanitized.summary, sanitized.content)
         if embedded_cmd:
             integrity = inspect_command_integrity(embedded_cmd)
@@ -157,7 +155,7 @@ class _KnowledgeStoreMixin:
     @staticmethod
     def _row_to_knowledge(row: sqlite3.Row) -> KnowledgeItem:
         """Convert a SQLite row into a validated KnowledgeItem."""
-        from engine.models import KnowledgeItem  # noqa: PLC0415
+        from engine.models import KnowledgeItem
         keys = set(row.keys())
         raw_kind = row["artifact_kind"] if "artifact_kind" in keys and row["artifact_kind"] else "KNOWLEDGE"
         try:
@@ -231,7 +229,7 @@ class _KnowledgeStoreMixin:
         validation_result: str = "",
     ) -> None:
         """Persist a version record in SQLite and JSON snapshot on disk."""
-        from engine.models import KnowledgeVersion  # noqa: PLC0415
+        from engine.models import KnowledgeVersion
         snapshot_json = item.model_dump_json(indent=2)
         version_rec = KnowledgeVersion(
             item_id=item.item_id,
@@ -524,7 +522,7 @@ class _KnowledgeStoreMixin:
             KeyError: If item_id does not exist.
             ValueError: If item is not VERIFIED/ACTIVE, is stale, is conflicted, or is truncated.
         """
-        from engine.causal_learning import extract_embedded_recovery_command, inspect_command_integrity  # noqa: PLC0415
+        from engine.causal_learning import extract_embedded_recovery_command, inspect_command_integrity
         existing = self.get_knowledge(item_id)
         if existing is None:
             raise KeyError(f"Knowledge item {item_id!r} not found.")
@@ -555,8 +553,8 @@ class _KnowledgeStoreMixin:
         Returns:
             List of conflicting (item_id_a, item_id_b) pairs transitioned to CONFLICTED.
         """
-        from engine.models import KnowledgeItem  # noqa: PLC0415
-        from engine.causal_learning import extract_embedded_recovery_command  # noqa: PLC0415
+        from engine.models import KnowledgeItem
+        from engine.causal_learning import extract_embedded_recovery_command
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM knowledge_items WHERE status IN (?, ?)",
@@ -620,7 +618,7 @@ class _KnowledgeStoreMixin:
         Returns:
             Dictionary reporting revoked_item_id, affected_skills, and affected_failure_patterns.
         """
-        from engine.models import RollbackAuditRecord  # noqa: PLC0415
+        from engine.models import RollbackAuditRecord
         if not reason.strip():
             raise ValueError("A non-empty reason is required to revoke knowledge.")
         existing = self.get_knowledge(item_id)
@@ -648,7 +646,7 @@ class _KnowledgeStoreMixin:
                     change_reason=f"Source knowledge {item_id} revoked",
                 )
                 if updated_sk.skill_path and Path(updated_sk.skill_path).exists():
-                    from engine.skill_factory import render_skill_markdown  # noqa: PLC0415
+                    from engine.skill_factory import render_skill_markdown
 
                     Path(updated_sk.skill_path).write_text(
                         render_skill_markdown(updated_sk),
@@ -709,7 +707,7 @@ class _KnowledgeStoreMixin:
         Raises:
             KeyError: If item_id or target_version snapshot is not found.
         """
-        from engine.models import KnowledgeItem, RollbackAuditRecord  # noqa: PLC0415
+        from engine.models import KnowledgeItem, RollbackAuditRecord
         current = self.get_knowledge(item_id)
         prev_ver = current.version if current is not None else 0
         prev_state = current.status.value if current is not None else "UNKNOWN"
@@ -745,7 +743,7 @@ class _KnowledgeStoreMixin:
 
     def get_versions(self, item_id: str) -> list[KnowledgeVersion]:
         """Return version history for an item ordered oldest to newest."""
-        from engine.models import KnowledgeVersion  # noqa: PLC0415
+        from engine.models import KnowledgeVersion
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM knowledge_versions WHERE item_id = ? ORDER BY version ASC",
@@ -840,7 +838,7 @@ class _KnowledgeStoreMixin:
         Returns:
             Ranked list of matching KnowledgeItem objects.
         """
-        from engine.models import KnowledgeItem  # noqa: PLC0415
+        from engine.models import KnowledgeItem
         allowed_statuses = (
             [
                 KnowledgeStatus.ACTIVE.value,
@@ -946,7 +944,7 @@ class _KnowledgeStoreMixin:
         Returns:
             List of updated KnowledgeItem instances.
         """
-        from engine.models import KnowledgeItem  # noqa: PLC0415
+        from engine.models import KnowledgeItem
         unique_ids = list(dict.fromkeys(i for i in item_ids if i))
         updated_items: list[KnowledgeItem] = []
         for item_id in unique_ids:
@@ -1027,7 +1025,7 @@ class _KnowledgeStoreMixin:
             KeyError: If item_id does not exist.
             ValueError: If item is retired or duplicates an existing draft skill.
         """
-        from engine.causal_learning import sanitize_instruction_text  # noqa: PLC0415
+        from engine.causal_learning import sanitize_instruction_text
         item = self.get_knowledge(item_id)
         if item is None:
             raise KeyError(f"Knowledge item {item_id!r} not found.")
@@ -1087,7 +1085,7 @@ class _KnowledgeStoreMixin:
 
     def run_maintenance(self) -> MaintenanceReport:
         """Audit the knowledge store for duplicates, stale entries, and broken links."""
-        from engine.models import MaintenanceReport  # noqa: PLC0415
+        from engine.models import MaintenanceReport
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM knowledge_items").fetchall()
             proposals_count = int(
@@ -1145,7 +1143,7 @@ class _KnowledgeStoreMixin:
 
     def get_learning_effectiveness_report(self) -> LearningEffectivenessReport:
         """Compute Section 3.9 Causal Learning quality, false-positive, and reuse metrics."""
-        from engine.models import LearningEffectivenessReport  # noqa: PLC0415
+        from engine.models import LearningEffectivenessReport
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM knowledge_items").fetchall()
             f_rows = conn.execute(

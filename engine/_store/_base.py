@@ -501,6 +501,57 @@ class _StoreConnectionBase:
 
                 CREATE INDEX IF NOT EXISTS idx_resource_conflicts_parent
                     ON resource_conflicts (parent_conversation_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS telemetry_ledger (
+                    ledger_id TEXT PRIMARY KEY,
+                    record_kind TEXT NOT NULL,
+                    legacy_source_table TEXT NOT NULL,
+                    legacy_source_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL,
+                    model_name TEXT NOT NULL DEFAULT '',
+                    requested_model TEXT NOT NULL DEFAULT 'UNKNOWN',
+                    resolved_model TEXT NOT NULL DEFAULT 'UNKNOWN',
+                    actual_execution_model TEXT NOT NULL DEFAULT 'UNKNOWN',
+                    provider TEXT NOT NULL DEFAULT 'antigravity',
+                    skill_name TEXT NOT NULL DEFAULT '',
+                    workflow_phase TEXT NOT NULL DEFAULT '',
+                    task_category TEXT NOT NULL DEFAULT '',
+                    token_source TEXT NOT NULL DEFAULT 'unavailable',
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    cached_input_tokens INTEGER,
+                    cache_read_tokens INTEGER,
+                    cache_write_tokens INTEGER,
+                    model_calls INTEGER NOT NULL DEFAULT 0,
+                    subagent_calls INTEGER NOT NULL DEFAULT 0,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    error_count INTEGER NOT NULL DEFAULT 0,
+                    duplicate_reads INTEGER NOT NULL DEFAULT 0,
+                    loop_count INTEGER NOT NULL DEFAULT 0,
+                    local_ops INTEGER NOT NULL DEFAULT 0,
+                    knowledge_reused INTEGER NOT NULL DEFAULT 0,
+                    context_bytes INTEGER NOT NULL DEFAULT 0,
+                    duration_seconds REAL,
+                    succeeded INTEGER,
+                    test_passed INTEGER,
+                    qa_rejected INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT '',
+                    estimated_cost_usd REAL,
+                    actual_cost REAL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    start_time TEXT NOT NULL DEFAULT '',
+                    end_time TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE (legacy_source_table, legacy_source_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_telemetry_ledger_kind
+                    ON telemetry_ledger (record_kind, created_at);
+                CREATE INDEX IF NOT EXISTS idx_telemetry_ledger_conv
+                    ON telemetry_ledger (conversation_id, record_kind);
                 """
             )
             self._ensure_columns(
@@ -643,7 +694,198 @@ class _StoreConnectionBase:
                 "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
                 (7, "Evolution 3.2 dynamic subagent resource leases and write-conflict audit", now),
             )
+            self._backfill_telemetry_ledger_on_conn(conn)
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (8, "Evolution 3.2 unified non-destructive telemetry_ledger with 3-table reconciliation", now),
+            )
             conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+
+    @staticmethod
+    def _backfill_telemetry_ledger_on_conn(conn: sqlite3.Connection) -> dict[str, int]:
+        """Idempotently synchronize all agent_metrics, usage_records, and cost_ledger rows into telemetry_ledger."""
+        am_cur = conn.execute(
+            """
+            INSERT OR REPLACE INTO telemetry_ledger (
+                ledger_id, record_kind, legacy_source_table, legacy_source_id,
+                conversation_id, task_id, agent_name, model_name,
+                requested_model, resolved_model, actual_execution_model,
+                provider, skill_name, workflow_phase, task_category, token_source,
+                input_tokens, output_tokens, cached_input_tokens, cache_read_tokens, cache_write_tokens,
+                model_calls, subagent_calls, step_count, retry_count, error_count,
+                duplicate_reads, loop_count, local_ops, knowledge_reused, context_bytes,
+                duration_seconds, succeeded, test_passed, qa_rejected, status,
+                estimated_cost_usd, actual_cost, notes, start_time, end_time, created_at
+            )
+            SELECT
+                'am:' || metric_id,
+                'AGENT_PERFORMANCE',
+                'agent_metrics',
+                metric_id,
+                conversation_id,
+                conversation_id,
+                agent_name,
+                COALESCE(model_name, ''),
+                'UNKNOWN',
+                'UNKNOWN',
+                COALESCE(NULLIF(model_name, ''), 'UNKNOWN'),
+                'antigravity',
+                '',
+                '',
+                task_category,
+                CASE WHEN input_tokens IS NOT NULL OR output_tokens IS NOT NULL THEN 'measured' ELSE 'unavailable' END,
+                input_tokens,
+                output_tokens,
+                NULL,
+                cache_read_tokens,
+                NULL,
+                0,
+                COALESCE(subagent_calls, 0),
+                step_count,
+                retry_count,
+                0,
+                COALESCE(duplicate_reads, 0),
+                COALESCE(loop_count, 0),
+                COALESCE(local_ops, 0),
+                COALESCE(knowledge_reused, 0),
+                COALESCE(context_bytes, 0),
+                duration_seconds,
+                succeeded,
+                test_passed,
+                qa_rejected,
+                CASE WHEN succeeded = 1 THEN 'succeeded' ELSE 'failed' END,
+                NULL,
+                NULL,
+                notes,
+                '',
+                '',
+                created_at
+            FROM agent_metrics
+            """
+        )
+        ur_cur = conn.execute(
+            """
+            INSERT OR REPLACE INTO telemetry_ledger (
+                ledger_id, record_kind, legacy_source_table, legacy_source_id,
+                conversation_id, task_id, agent_name, model_name,
+                requested_model, resolved_model, actual_execution_model,
+                provider, skill_name, workflow_phase, task_category, token_source,
+                input_tokens, output_tokens, cached_input_tokens, cache_read_tokens, cache_write_tokens,
+                model_calls, subagent_calls, step_count, retry_count, error_count,
+                duplicate_reads, loop_count, local_ops, knowledge_reused, context_bytes,
+                duration_seconds, succeeded, test_passed, qa_rejected, status,
+                estimated_cost_usd, actual_cost, notes, start_time, end_time, created_at
+            )
+            SELECT
+                'ur:' || record_id,
+                'RESOURCE_CONSUMPTION',
+                'usage_records',
+                record_id,
+                session_id,
+                task_id,
+                agent_name,
+                model,
+                COALESCE(requested_model, 'UNKNOWN'),
+                COALESCE(resolved_model, 'UNKNOWN'),
+                COALESCE(actual_execution_model, 'UNKNOWN'),
+                provider,
+                '',
+                '',
+                '',
+                token_source,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                cache_read_tokens,
+                NULL,
+                0,
+                0,
+                0,
+                COALESCE(retry_count, 0),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                NULL,
+                NULL,
+                NULL,
+                0,
+                status,
+                estimated_cost,
+                actual_cost,
+                '',
+                start_time,
+                end_time,
+                end_time
+            FROM usage_records
+            """
+        )
+        cl_cur = conn.execute(
+            """
+            INSERT OR REPLACE INTO telemetry_ledger (
+                ledger_id, record_kind, legacy_source_table, legacy_source_id,
+                conversation_id, task_id, agent_name, model_name,
+                requested_model, resolved_model, actual_execution_model,
+                provider, skill_name, workflow_phase, task_category, token_source,
+                input_tokens, output_tokens, cached_input_tokens, cache_read_tokens, cache_write_tokens,
+                model_calls, subagent_calls, step_count, retry_count, error_count,
+                duplicate_reads, loop_count, local_ops, knowledge_reused, context_bytes,
+                duration_seconds, succeeded, test_passed, qa_rejected, status,
+                estimated_cost_usd, actual_cost, notes, start_time, end_time, created_at
+            )
+            SELECT
+                'cl:' || entry_id,
+                'PHASE_COST_ATTRIBUTION',
+                'cost_ledger',
+                entry_id,
+                conversation_id,
+                task_id,
+                agent_name,
+                model,
+                COALESCE(requested_model, 'UNKNOWN'),
+                COALESCE(resolved_model, 'UNKNOWN'),
+                COALESCE(actual_execution_model, 'UNKNOWN'),
+                'antigravity',
+                skill_name,
+                workflow_phase,
+                '',
+                token_source,
+                input_tokens,
+                output_tokens,
+                NULL,
+                cache_read_tokens,
+                cache_write_tokens,
+                COALESCE(model_calls, 0),
+                COALESCE(subagent_calls, 0),
+                0,
+                COALESCE(retry_count, 0),
+                COALESCE(error_count, 0),
+                0,
+                0,
+                0,
+                0,
+                0,
+                duration_seconds,
+                succeeded,
+                NULL,
+                0,
+                CASE WHEN succeeded = 1 THEN 'succeeded' ELSE 'failed' END,
+                estimated_cost_usd,
+                NULL,
+                '',
+                '',
+                '',
+                created_at
+            FROM cost_ledger
+            """
+        )
+        return {
+            "agent_metrics_synced": int(am_cur.rowcount or 0),
+            "usage_records_synced": int(ur_cur.rowcount or 0),
+            "cost_ledger_synced": int(cl_cur.rowcount or 0),
+        }
 
     def rollback_schema_to_v1(self) -> int:
         """Non-destructively revert schema version marker and drop empty 2.0 tables if needed.
@@ -663,6 +905,7 @@ class _StoreConnectionBase:
             "rollback_audit",
             "resource_leases",
             "resource_conflicts",
+            "telemetry_ledger",
             "schema_migrations",
         )
         with closing(self._connect()) as conn, conn:
