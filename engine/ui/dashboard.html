@@ -275,9 +275,12 @@
       }
 
       function esc(str) {
-        const d = document.createElement("div");
-        d.textContent = str == null ? "" : String(str);
-        return d.innerHTML;
+        return (str == null ? "" : String(str))
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
       }
 
       function renderAll(data) {
@@ -288,7 +291,7 @@
         document.getElementById("m-reused").textContent = stats.total_reuses ?? 0;
         document.getElementById("m-drafts").textContent = (data.skills || []).length;
         document.getElementById("m-sessions").textContent = stats.sessions_tracked ?? 0;
-        document.getElementById("schema-pill").textContent = "v2.4 · Schema v" + (stats.schema_version ?? 5);
+        document.getElementById("schema-pill").textContent = "v3.0 · Schema v" + (stats.schema_version ?? 6);
 
         const lessonsEl = document.getElementById("lessons-list");
         const items = data.knowledge || [];
@@ -338,8 +341,8 @@
                 <div class="item-title">[Proposal · ${esc(pr.status)}] ${esc(pr.title)}</div>
                 ${actionable ? `
                   <div class="badges">
-                    <button type="button" class="btn btn-ok" data-prop="${esc(pr.proposal_id)}" data-dec="approved">Approve</button>
-                    <button type="button" class="btn btn-danger" data-prop="${esc(pr.proposal_id)}" data-dec="rejected">Reject</button>
+                    <button type="button" class="btn btn-ok" data-prop="${esc(pr.proposal_id)}" data-hash="${esc(pr.content_hash || "")}" data-dec="approved">Approve</button>
+                    <button type="button" class="btn btn-danger" data-prop="${esc(pr.proposal_id)}" data-hash="${esc(pr.content_hash || "")}" data-dec="rejected">Reject</button>
                   </div>
                 ` : ""}
               </div>
@@ -443,17 +446,19 @@
         }
         const propId = e.target && e.target.getAttribute && e.target.getAttribute("data-prop");
         const dec = e.target && e.target.getAttribute && e.target.getAttribute("data-dec");
+        const propHash = (e.target && e.target.getAttribute && e.target.getAttribute("data-hash")) || "";
         if (propId && dec) {
           callAppTool("evolution_app_decide_proposal", {
             proposal_id: propId,
             decision: dec,
+            expected_content_hash: propHash,
           });
         }
       });
 
       sendRpc("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "Antigravity Evolution", version: "2.4.0" },
+        appInfo: { name: "Antigravity Evolution", version: "3.0.0" },
         appCapabilities: {},
       }).then((initRes) => {
         if (initRes && initRes.hostContext) applyContext(initRes.hostContext);

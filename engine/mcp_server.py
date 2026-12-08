@@ -12,6 +12,7 @@ _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
+from engine.causal_learning import sanitize_instruction_text  # noqa: E402
 from engine.models import KnowledgeStatus  # noqa: E402
 from engine.redactor import redact_data  # noqa: E402
 from engine.store import EvolutionStore  # noqa: E402
@@ -68,7 +69,17 @@ class EvolutionMCPServer:
         with closing(self.store._connect()) as conn:
             verified_count = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM knowledge_items WHERE status = 'VERIFIED'"
+                    "SELECT COUNT(*) FROM knowledge_items WHERE status IN ('VERIFIED', 'ACTIVE')"
+                ).fetchone()[0]
+            )
+            active_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM knowledge_items WHERE status = 'ACTIVE'"
+                ).fetchone()[0]
+            )
+            quarantined_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM knowledge_items WHERE status = 'QUARANTINED'"
                 ).fetchone()[0]
             )
             total_reuses = int(
@@ -83,21 +94,45 @@ class EvolutionMCPServer:
                 conn.execute("SELECT COUNT(*) FROM session_states").fetchone()[0]
             )
 
+        def _scrub_ui(val: Any) -> Any:
+            match val:
+                case str():
+                    return sanitize_instruction_text(val)
+                case list():
+                    return [_scrub_ui(v) for v in val]
+                case dict():
+                    return {
+                        str(k): _scrub_ui(v)
+                        for k, v in val.items()
+                        if str(k) not in {"source_session_id", "file_hashes"}
+                    }
+                case _:
+                    return val
+
+        proposal_dicts: list[dict[str, Any]] = []
+        for pr in proposals[:30]:
+            p_dump = pr.model_dump()
+            notes = {a.reason for a in self.store.list_approval_audits(pr.proposal_id) if a.reason}
+            p_dump["content_hash"] = self.store._proposal_content_hash(pr, audit_notes=notes)
+            proposal_dicts.append(p_dump)
+
         snapshot: dict[str, Any] = {
             "stats": {
                 "schema_version": self.store.get_schema_version(),
                 "verified_count": verified_count,
+                "active_count": active_count,
+                "quarantined_count": quarantined_count,
                 "total_reuses": total_reuses,
                 "failure_patterns_count": fp_count,
                 "sessions_tracked": sessions_tracked,
             },
-            "query": query.strip(),
+            "query": sanitize_instruction_text(query.strip()),
             "knowledge": [it.model_dump() for it in items],
             "skills": [sk.model_dump() for sk in skills],
-            "proposals": [pr.model_dump() for pr in proposals[:30]],
+            "proposals": proposal_dicts,
             "agent_stats": agent_stats,
         }
-        return redact_data(snapshot)
+        return _scrub_ui(redact_data(snapshot))
 
     def _list_tools(self) -> list[dict[str, Any]]:
         """Return MCP tool definitions keeping mutation tools app-only (`0` model bloat)."""
@@ -168,6 +203,7 @@ class EvolutionMCPServer:
                     "properties": {
                         "proposal_id": {"type": "string"},
                         "decision": {"type": "string", "enum": ["approved", "rejected"]},
+                        "expected_content_hash": {"type": "string"},
                     },
                     "required": ["proposal_id", "decision"],
                     "additionalProperties": False,
@@ -180,8 +216,14 @@ class EvolutionMCPServer:
         """Dispatch an MCP tool call and return content + structuredContent."""
         match name:
             case "evolution_open_dashboard" | "evolution_app_query":
-                q = str(arguments.get("query", "") or "")
-                lim = int(arguments.get("limit", 25) or 25)
+                raw_q = arguments.get("query", "")
+                if raw_q is not None and not isinstance(raw_q, str):
+                    raise ValueError("query must be a string.")
+                q = str(raw_q or "")
+                raw_lim = arguments.get("limit", 25)
+                if not isinstance(raw_lim, (int, float, str, type(None))) or isinstance(raw_lim, bool):
+                    raise ValueError("limit must be an integer.")
+                lim = int(raw_lim or 25)
                 snap = self.build_dashboard_snapshot(query=q, limit=lim)
                 stats = snap["stats"]
                 summary = (
@@ -214,13 +256,21 @@ class EvolutionMCPServer:
             case "evolution_app_decide_proposal":
                 prop_id = str(arguments.get("proposal_id", "") or "").strip()
                 decision = str(arguments.get("decision", "") or "").strip().lower()
+                exp_hash = str(arguments.get("expected_content_hash", "") or "").strip()
+                if not prop_id:
+                    raise ValueError("proposal_id is required.")
                 if decision not in {"approved", "rejected"}:
                     raise ValueError("decision must be 'approved' or 'rejected'.")
+                if decision == "approved" and not exp_hash:
+                    raise ValueError(
+                        "expected_content_hash is required to approve a proposal (TOCTOU integrity check)."
+                    )
                 self.store.update_proposal_status(
                     prop_id,
-                    status=decision,
+                    new_status=decision,
                     note=f"Decided via Evolution Side Pane ({decision})",
-                    actor="user",
+                    actor="human",
+                    expected_content_hash=exp_hash,
                 )
                 snap = self.build_dashboard_snapshot()
                 return {
@@ -261,7 +311,7 @@ class EvolutionMCPServer:
                         },
                         "serverInfo": {
                             "name": "antigravity-evolution",
-                            "version": "2.4.0",
+                            "version": "3.0.0",
                         },
                     }
                 case "ping":
@@ -301,7 +351,7 @@ class EvolutionMCPServer:
                     tool_args = raw_args if isinstance(raw_args, dict) else {}
                     try:
                         result = self._call_tool(tool_name, tool_args)
-                    except (KeyError, ValueError) as tool_exc:
+                    except (KeyError, ValueError, TypeError, PermissionError) as tool_exc:
                         result = {
                             "content": [{"type": "text", "text": f"Error: {tool_exc}"}],
                             "isError": True,
@@ -313,7 +363,7 @@ class EvolutionMCPServer:
                         "error": {"code": -32601, "message": f"Method not found: {method}"},
                     }
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
-        except (KeyError, ValueError, OSError) as exc:
+        except (KeyError, ValueError, TypeError, PermissionError, OSError) as exc:
             logger.error("MCP request error on %s: %s", method, exc)
             return {
                 "jsonrpc": "2.0",

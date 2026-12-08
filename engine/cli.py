@@ -70,7 +70,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_inv = sub.add_parser("invalidate", help="Mark an item INVALID or DEPRECATED")
     p_inv.add_argument("item_id")
     p_inv.add_argument("--reason", required=True)
-    p_inv.add_argument("--status", choices=["INVALID", "DEPRECATED", "SUPERSEDED"], default="INVALID")
+    p_inv.add_argument(
+        "--status",
+        choices=["INVALID", "DEPRECATED", "SUPERSEDED", "REVOKED", "QUARANTINED", "STALE", "REJECTED", "CONFLICTED"],
+        default="INVALID",
+    )
+
+    p_act = sub.add_parser("activate", help="Promote a VERIFIED item to ACTIVE for live context injection")
+    p_act.add_argument("item_id")
+    p_act.add_argument("--reason", default="Activated via CLI")
+
+    p_rev = sub.add_parser("revoke", help="Revoke a knowledge item and cascade quarantine to dependent drafts")
+    p_rev.add_argument("item_id")
+    p_rev.add_argument("--reason", required=True)
+
+    p_mig3 = sub.add_parser("migrate-v3", help="Audit or non-destructively migrate pre-v3 knowledge and draft skills")
+    p_mig3.add_argument("--apply", action="store_true", help="Apply migration (default is preview dry-run)")
+
+    sub.add_parser("learning-report", help="Show v3.0 Causal Learning effectiveness, false-positive, and reuse metrics")
+    sub.add_parser("detect-conflicts", help="Detect and mark contradictory active/verified recovery rules")
+    sub.add_parser("skill-audit", help="Audit all skills on disk, check overlaps/broken links, and build <40 consolidation plan")
+
+    p_sdisc = sub.add_parser("skill-discover", help="Discover canonical non-overlapping skills for a task")
+    p_sdisc.add_argument("--task", required=True)
+    p_sdisc.add_argument("--limit", type=int, default=3)
+
+    sub.add_parser("mcp-audit", help="Audit global and plugin MCP server lifecycles, schema validity, and duplicates")
 
     p_rb = sub.add_parser("rollback", help="Rollback an item to a previous version")
     p_rb.add_argument("item_id")
@@ -154,7 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_app = sub.add_parser("approve-proposal", help="Mark an improvement proposal approved")
     p_app.add_argument("proposal_id")
     p_app.add_argument("--note", default="")
-    p_app.add_argument("--actor", default="human")
+    p_app.add_argument("--actor", default="cli-agent")
 
     p_rej = sub.add_parser("reject-proposal", help="Mark an improvement proposal rejected")
     p_rej.add_argument("proposal_id")
@@ -246,6 +271,32 @@ def main(argv: list[str] | None = None) -> int:
                 target_status=KnowledgeStatus(args.status),
             )
             out = updated.model_dump()
+        case "activate":
+            out = store.activate_knowledge(args.item_id, reason=args.reason).model_dump()
+        case "revoke":
+            out = store.revoke_knowledge(args.item_id, reason=args.reason)
+        case "migrate-v3":
+            out = store.migrate_legacy_knowledge_v3(dry_run=not args.apply)
+        case "learning-report":
+            out = store.get_learning_effectiveness_report().model_dump()
+        case "detect-conflicts":
+            out = {"conflicts_marked": store.detect_and_mark_conflicts()}
+        case "skill-audit":
+            from engine.skill_registry import audit_skill_ecosystem
+
+            usage_by_sk: dict[str, int] = {}
+            for entry in store.list_cost_entries():
+                if entry.skill_name:
+                    usage_by_sk[entry.skill_name] = usage_by_sk.get(entry.skill_name, 0) + 1
+            out = audit_skill_ecosystem(usage_by_skill=usage_by_sk).model_dump()
+        case "skill-discover":
+            from engine.skill_registry import discover_skills_for_task
+
+            out = {"recommended_skills": discover_skills_for_task(args.task, max_results=args.limit)}
+        case "mcp-audit":
+            from engine.mcp_lifecycle import audit_mcp_lifecycle
+
+            out = audit_mcp_lifecycle()
         case "rollback":
             rolled = store.rollback_knowledge(args.item_id, target_version=args.version, reason=args.reason)
             out = rolled.model_dump()
