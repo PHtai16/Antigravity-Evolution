@@ -5,6 +5,7 @@ import uuid
 
 from engine.models import (
     AdaptiveRoutePlan,
+    AgentAssignment,
     BudgetConfig,
     RuntimeTaskNode,
     RuntimeTaskStatus,
@@ -53,6 +54,32 @@ def get_runtime_capabilities() -> dict[str, dict[str, str]]:
     }
 
 
+def validate_file_ownership(assignments: list[AgentAssignment]) -> list[str]:
+    """Detect overlapping write ownership across concurrent producer subagents (Section 5.1).
+
+    Args:
+        assignments: Planned AgentAssignment entries in a multi-agent team.
+
+    Returns:
+        List of human-readable conflict descriptions; empty when file ownership is disjoint.
+    """
+    owners_by_path: dict[str, list[str]] = {}
+    for assign in assignments:
+        for raw_path in assign.owned_paths:
+            norm = raw_path.strip().replace("\\", "/").lower()
+            if norm:
+                owners_by_path.setdefault(norm, []).append(assign.instance_id or assign.agent_role)
+
+    conflicts: list[str] = []
+    for path_key, owners in sorted(owners_by_path.items()):
+        unique_owners = sorted(set(owners))
+        if len(unique_owners) > 1:
+            conflicts.append(
+                f"Overlapping file ownership on '{path_key}' across agents: {', '.join(unique_owners)}"
+            )
+    return conflicts
+
+
 def create_execution_plan(
     store: EvolutionStore,
     conversation_id: str,
@@ -60,6 +87,9 @@ def create_execution_plan(
     parent_task_id: str = "",
 ) -> list[RuntimeTaskNode]:
     """Materialize an AdaptiveRoutePlan into persistent DAG RuntimeTaskNode entries."""
+    ownership_conflicts = validate_file_ownership(plan.recommended_agents)
+    if ownership_conflicts:
+        raise ValueError(f"Cannot materialize plan with file ownership conflicts: {ownership_conflicts}")
     cid = conversation_id or "default"
     role_to_task_id: dict[str, str] = {}
     nodes: list[RuntimeTaskNode] = []

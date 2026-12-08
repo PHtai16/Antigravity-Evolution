@@ -1,7 +1,7 @@
 [project]
 name = "antigravity-evolution"
-version = "2.4.0"
-description = "Autonomous multi-agent orchestration, causal recovery learning, failure intelligence, test-first governance, and human approval gates for Antigravity."
+version = "3.0.0"
+description = "Autonomous multi-agent governance v3.0, evidence-based causal learning, skill ecosystem registry, test-first governance, and human approval gates for Antigravity."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

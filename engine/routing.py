@@ -4,16 +4,24 @@ from pathlib import Path
 import re
 from typing import Any
 
+from engine.causal_learning import (
+    compute_environment_fit,
+    extract_embedded_recovery_command,
+    inspect_command_integrity,
+    sanitize_instruction_text,
+)
 from engine.models import (
     AdaptiveRoutePlan,
     AgentAssignment,
     CauseCertainty,
     ContextPack,
     CoordinationPattern,
+    EngineeringLevel,
     ExecutionPath,
     HandoffEfficiencyReport,
     ImprovementProposal,
     KnowledgeItem,
+    KnowledgeStatus,
     ModelTier,
     RoutingDecision,
     ScopedContextBundle,
@@ -263,10 +271,17 @@ def build_context_pack(
     fresh_items: list[KnowledgeItem] = []
     stale_ids: list[str] = []
     for item in candidates:
+        if item.status not in {KnowledgeStatus.ACTIVE, KnowledgeStatus.VERIFIED}:
+            continue
         if is_knowledge_stale(item):
             stale_ids.append(item.item_id)
-        else:
-            fresh_items.append(item)
+            continue
+        if compute_environment_fit(item.tech_context) < 0.5:
+            continue
+        embedded_cmd = extract_embedded_recovery_command(item.summary, item.content)
+        if embedded_cmd and not inspect_command_integrity(embedded_cmd).is_complete:
+            continue
+        fresh_items.append(item)
         if len(fresh_items) >= knowledge_limit:
             break
 
@@ -297,6 +312,7 @@ def build_context_pack(
             }
         )
 
+    generic_exit_re = re.compile(r"^(?:Command exited with code \d+\.?|Exit \d+:\s*)$", re.IGNORECASE)
     for fail in failures:
         if not include_unverified_failures and fail.certainty == CauseCertainty.UNVERIFIED:
             continue
@@ -305,10 +321,15 @@ def build_context_pack(
             and fail.resolution.strip() == "Recovered after tool error within session"
         ):
             continue
-        fix = fail.resolution or fail.root_cause
+        if generic_exit_re.match(fail.symptoms.strip()):
+            continue
+        res_cmd = re.sub(r"^Use\s+[A-Za-z0-9_]+:\s*", "", fail.resolution.strip()).strip()
+        if res_cmd and not inspect_command_integrity(res_cmd).is_complete:
+            continue
+        fix = sanitize_instruction_text(fail.resolution or fail.root_cause)
         line = (
             f"- [Failure | {fail.certainty.value} | x{fail.occurrence_count}] "
-            f"{fail.technology}: {fail.symptoms[:120]} -> {fix[:120]}"
+            f"{fail.technology}: {sanitize_instruction_text(fail.symptoms)[:140]} -> {fix}"
         )
         line_bytes = len(line.encode("utf-8")) + 1
         if used_bytes + line_bytes > max_bytes:
@@ -685,4 +706,75 @@ def select_routing_backend(
         "backend": "native_subagent",
         "target_model": arg,
         "reason": "Interactive/tool-using or strong-capability task routed via native invoke_subagent.",
+    }
+
+
+_CRITICAL_TASK_RE = re.compile(
+    r"\b(migration|schema|authentication|auth|permission|hook|pretooluse|mcp\s+lifecycle|"
+    r"orchestration|multi-agent|security|redactor|sqlite|database\s+lock|rollback)\b",
+    re.IGNORECASE,
+)
+_SIMPLE_TASK_RE = re.compile(
+    r"\b(typo|readme|comment|rename\s+label|one-line|minor\s+condition|doc\s+fix|formatting)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_engineering_level(
+    task_description: str,
+    target_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Classify task engineering rigor into Level 1 (Simple), Level 2 (Normal), or Level 3 (Critical).
+
+    Reconciles Ponytail minimal-change discipline with Pydantic/ENG-TEST-001 governance (Section 7).
+
+    Args:
+        task_description: Natural-language description of the engineering change.
+        target_files: Optional list of target file paths.
+
+    Returns:
+        Governance policy dictionary specifying Pydantic, docstring, logging, and test expectations.
+    """
+    text = task_description.strip()
+    files = [f.lower() for f in (target_files or [])]
+    touches_critical_file = any(
+        tok in f
+        for f in files
+        for tok in ("store.py", "guards_core.py", "hooks", "redactor.py", "auth", "mcp", "migration")
+    )
+    docs_only = bool(files) and all(f.endswith((".md", ".txt", ".rst")) for f in files)
+
+    if _CRITICAL_TASK_RE.search(text) or touches_critical_file:
+        return {
+            "level": EngineeringLevel.LEVEL_3_CRITICAL.value,
+            "style_mode": "critical_rigor",
+            "pydantic_required": True,
+            "boundary_validation_only": True,
+            "docstring_policy": "public_api_and_side_effects",
+            "logging_policy": "structured_operational_no_secrets",
+            "test_scope": "unit_integration_regression_migration",
+            "rollback_strategy_required": True,
+        }
+
+    if docs_only or (_SIMPLE_TASK_RE.search(text) and len(files) <= 1):
+        return {
+            "level": EngineeringLevel.LEVEL_1_SIMPLE.value,
+            "style_mode": "minimal_diff",
+            "pydantic_required": False,
+            "boundary_validation_only": True,
+            "docstring_policy": "only_if_new_public_api",
+            "logging_policy": "none_unless_operational",
+            "test_scope": "targeted_or_existing_check",
+            "rollback_strategy_required": False,
+        }
+
+    return {
+        "level": EngineeringLevel.LEVEL_2_NORMAL.value,
+        "style_mode": "clean_modular",
+        "pydantic_required": False,
+        "boundary_validation_only": True,
+        "docstring_policy": "public_functions_and_classes",
+        "logging_policy": "operational_lifecycle_and_errors",
+        "test_scope": "behavior_and_edge_case_unit_tests",
+        "rollback_strategy_required": False,
     }

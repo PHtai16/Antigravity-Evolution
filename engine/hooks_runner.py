@@ -11,6 +11,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
 
 from engine.guards_core import (  # noqa: E402
     compute_prompt_fingerprint,
+    detect_untrusted_override,
     pop_last_error_flag,
     read_prompt_fingerprint,
     try_post_tool_use_fast,
@@ -126,12 +127,15 @@ def handle_pre_invocation(hook_input: Any, store: Any) -> dict[str, Any]:
         if raw_prompt and not read_prompt_fingerprint(store.root_dir, cid):
             write_prompt_fingerprint(store.root_dir, cid, raw_prompt)
         err_query = f"{last_err.get('tool', '')} {last_err.get('error', '')}".strip()
-        matches = store.query_knowledge(
-            keywords=err_query,
-            include_unverified=False,
-            limit=2,
-            increment_usage=True,
-        )
+        if not detect_untrusted_override(err_query)["suspicious"]:
+            matches = store.query_knowledge(
+                keywords=err_query,
+                include_unverified=False,
+                limit=2,
+                increment_usage=True,
+            )
+        else:
+            matches = []
         if matches:
             reused_ids = [m.item_id for m in matches]
             if hook_input.conversationId:
@@ -140,7 +144,7 @@ def handle_pre_invocation(hook_input: Any, store: Any) -> dict[str, Any]:
                 store.save_session_state(state)
             lines = ["[Antigravity Evolution JIT Recovery] Verified fix for recent tool error:"]
             for m in matches:
-                lines.append(f"- {m.title}: {m.summary[:220]}")
+                lines.append(f"- {m.title}: {m.summary}")
             return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
 
     # 2. Once-per-user-prompt context recall (covers workspaceless chats & topic shifts)
@@ -370,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
         site.main()
 
     from pydantic import ValidationError
+    import sqlite3  # noqa: PLC0415
     from engine.models import HookInput
     from engine.store import EvolutionStore
 
@@ -395,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = handle_stop(hook_input, store)
             case _:
                 result = {}
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
         logger.error("Hook execution error for %s: %s", args.event, exc)
         result = {"decision": "allow"} if args.event == "pre-tool-use" else {}
 

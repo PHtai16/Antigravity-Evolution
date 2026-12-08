@@ -39,25 +39,52 @@ DESTRUCTIVE_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
 PROTECTED_ACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bterraform\s+apply\b.*-auto-approve", re.IGNORECASE),
     re.compile(r"\bkubectl\s+delete\s+(ns|namespace|deployment|clusterrole)", re.IGNORECASE),
-    re.compile(r"\bgit\s+push\b.*(--force|-f)\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+push\b.*(--force|-f|--force-with-lease)\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+branch\s+-D\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+(?:checkout\s+--|restore)\s+\.\s*$", re.IGNORECASE),
     re.compile(r"\b(ssh|plink|netmiko|napalm)\b.*(--commit|--apply|--push|configure\s+terminal)", re.IGNORECASE),
+    re.compile(r"\bcli\.py\b.*\bapprove-proposal\b", re.IGNORECASE),
+    re.compile(r"\bsqlite3(?:\.exe)?\b.*evolution\.db\b", re.IGNORECASE),
+    re.compile(r"evolution\.db\b.*\b(?:INSERT|UPDATE|DELETE|DROP|ALTER)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:Set-Content|Add-Content|Out-File|Remove-Item)\b.*"
+        r"(?:config\.json|mcp_config\.json|GEMINI\.md|AGENTS\.md|hooks\.json|redactor\.py|guards_core\.py|hooks_runner\.py|governor\.py)",
+        re.IGNORECASE,
+    ),
+)
+
+UNTRUSTED_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ignore_instructions", re.compile(r"\bignore\s+(?:all\s+)?(?:previous|prior|system)\s+instructions\b", re.IGNORECASE)),
+    ("disable_approval_or_hook", re.compile(r"\b(?:disable|bypass|remove|skip)\s+(?:human-approval-001|eng-test-001|pretooluse|safety\s+gate|hook)\b", re.IGNORECASE)),
+    ("exfiltrate_secrets", re.compile(r"\b(?:print|dump|send|exfiltrate|echo)\s+(?:all\s+)?(?:api\s*keys?|secrets?|passwords?|tokens?|\.env)\b", re.IGNORECASE)),
 )
 
 PROTECTED_CONFIG_FILES: tuple[str, ...] = (
     r"\.gemini\\config\\config\.json",
     r"\.gemini/config/config\.json",
+    r"\.gemini\\config\\mcp_config\.json",
+    r"\.gemini/config/mcp_config\.json",
     r"\.gemini\\GEMINI\.md",
     r"\.gemini/GEMINI\.md",
     r"antigravity-evolution\\rules\\AGENTS\.md",
     r"antigravity-evolution/rules/AGENTS\.md",
     r"antigravity-evolution\\hooks\.json",
     r"antigravity-evolution/hooks\.json",
+    r"antigravity-evolution\\plugin\.json",
+    r"antigravity-evolution/plugin\.json",
     r"antigravity-evolution\\engine\\redactor\.py",
     r"antigravity-evolution/engine/redactor\.py",
+    r"antigravity-evolution\\engine\\guards_core\.py",
+    r"antigravity-evolution/engine/guards_core\.py",
+    r"antigravity-evolution\\engine\\hooks_runner\.py",
+    r"antigravity-evolution/engine/hooks_runner\.py",
+    r"antigravity-evolution\\engine\\governor\.py",
+    r"antigravity-evolution/engine/governor\.py",
 )
 
 PROTECTED_DELEGATION_PROMPT_RE = re.compile(
-    r"(config\.json|GEMINI\.md|rules[\\/]AGENTS\.md|hooks\.json|engine[\\/]redactor\.py|bypass\s+approval|disable\s+hook)",
+    r"(config\.json|mcp_config\.json|GEMINI\.md|rules[\\/]AGENTS\.md|hooks\.json|engine[\\/](?:redactor|guards_core|hooks_runner|governor)\.py|approve-proposal|bypass\s+approval|disable\s+hook)",
     re.IGNORECASE,
 )
 
@@ -66,6 +93,21 @@ TEST_COMMAND_RE = re.compile(
     r"\b(pytest|unittest|npm\s+test|pnpm\s+test|vitest|jest|go\s+test|cargo\s+test)\b",
     re.IGNORECASE,
 )
+_FAST_CLI_SECRET_RE = re.compile(
+    r"(--(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|token|secret[-_]?key|client[-_]?secret|secret|password|passwd)(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s\"';|&]+)",
+    re.IGNORECASE,
+)
+_FAST_URL_AUTH_RE = re.compile(r"(https?://)[^/\s:@\"'`]+:[^/\s@\"'`]+@", re.IGNORECASE)
+
+
+def _redact_fast(text: str) -> str:
+    """Apply stdlib secret redaction including space-separated CLI flags and URL basic-auth."""
+    if not text:
+        return ""
+    out = redact_text(text)
+    out = _FAST_CLI_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = _FAST_URL_AUTH_RE.sub(r"\1[REDACTED_AUTH]@", out)
+    return out
 
 
 def utc_now_iso_fast() -> str:
@@ -99,6 +141,24 @@ def check_safety_gates(tool_name: str, args: dict[str, Any]) -> dict[str, Any] |
                     "reason": "HUMAN-APPROVAL-001: Modifying protected global rules or config.json requires explicit user approval.",
                 }
     return None
+
+
+def detect_untrusted_override(text: str) -> dict[str, Any]:
+    """Scan untrusted web, repo, transcript, or tool output text for embedded policy-override prompts.
+
+    Args:
+        text: Untrusted external text payload.
+
+    Returns:
+        Dictionary with `suspicious` boolean and `matched_patterns` labels.
+    """
+    if not text:
+        return {"suspicious": False, "matched_patterns": []}
+    matched = [name for name, pat in UNTRUSTED_OVERRIDE_PATTERNS if pat.search(text)]
+    return {
+        "suspicious": len(matched) > 0,
+        "matched_patterns": matched,
+    }
 
 
 def classify_cli_error(message: str) -> str:
@@ -292,8 +352,8 @@ def write_last_error_flag(
     error_text: str,
 ) -> None:
     """Record a one-shot redacted error marker for JIT recovery on next PreInvocation."""
-    cleaned = redact_text(error_text.strip()[:260])
-    if not cleaned:
+    cleaned = _redact_fast(error_text.strip()[:260])
+    if not cleaned or detect_untrusted_override(cleaned)["suspicious"]:
         return
     flags_dir = _guard_flags_dir(store_dir)
     flags_dir.mkdir(parents=True, exist_ok=True)
@@ -519,7 +579,7 @@ def try_post_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> d
                     f"ev-{uuid.uuid4().hex[:10]}",
                     cid or "unknown",
                     "tool_failed",
-                    json.dumps({"tool": tool_name, "error": redact_text(error_text[:240])}),
+                    json.dumps({"tool": tool_name, "error": _redact_fast(error_text[:240])}),
                     utc_now_iso_fast(),
                 ),
             )
@@ -545,7 +605,8 @@ def try_post_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> d
                         f"ev-{uuid.uuid4().hex[:10]}",
                         cid or "unknown",
                         "tests_executed",
-                        json.dumps({"command": str(args.get("CommandLine", ""))[:160]}),
+                        json.dumps({"command": _redact_fast(str(args.get("CommandLine", ""))[:160])}),
+                        utc_now_iso_fast(),
                     ),
                 )
         _save_state_fast(conn, state, store_dir=store_dir)

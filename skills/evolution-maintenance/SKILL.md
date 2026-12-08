@@ -1,20 +1,23 @@
 ---
 name: evolution-maintenance
 description: >-
-  Audits and maintains the Antigravity Evolution 2.0 store, team blueprints,
-  skill registry, cost intelligence ledger, proposals, and schema migrations
-  with verified rollback.
+  Audits and maintains the Antigravity Evolution 3.0 store, causal learning
+  metrics, team blueprints, skill ecosystem registry, MCP lifecycle, cost
+  intelligence ledger, proposals, and schema migrations with verified rollback.
 ---
 
-# Evolution Store Maintenance & Cost Audit
+# Evolution Store Maintenance & Ecosystem Audit (v3.0)
 
 Run periodic or on-demand maintenance on `~/.gemini/antigravity/evolution-store/`:
 
-1. **Health, dedup, schema, noise pruning, and staleness audit**:
+1. **Health, causal learning quality, conflict check, skill & MCP lifecycle audit**:
    ```powershell
    $cli = "$HOME/.gemini/config/plugins/antigravity-evolution/engine/cli.py"
    python -X utf8 $cli maintain
-   python -X utf8 $cli prune-noise --backfill
+   python -X utf8 $cli learning-report
+   python -X utf8 $cli detect-conflicts
+   python -X utf8 $cli skill-audit
+   python -X utf8 $cli mcp-audit
    python -X utf8 $cli check-staleness
    python -X utf8 $cli schema-version
    ```
