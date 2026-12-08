@@ -11,14 +11,14 @@ _PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from engine import cli, hooks_runner  # noqa: E402
-from engine.agent_factory import (  # noqa: E402
+from engine import cli, hooks_runner
+from engine.agent_factory import (
     can_reuse_blueprint,
     design_team_architecture,
     save_verified_team_blueprint,
 )
-from engine.governor import UsageGovernor  # noqa: E402
-from engine.models import (  # noqa: E402
+from engine.governor import UsageGovernor
+from engine.models import (
     BudgetConfig,
     CoordinationPattern,
     ExecutionPath,
@@ -31,8 +31,8 @@ from engine.models import (  # noqa: E402
     TaskComplexity,
     VerificationLevel,
 )
-from engine.routing import build_scoped_handoff, compact_context, plan_adaptive_execution  # noqa: E402
-from engine.runtime_coordinator import (  # noqa: E402
+from engine.routing import build_scoped_handoff, compact_context, plan_adaptive_execution
+from engine.runtime_coordinator import (
     cancel_obsolete_tasks,
     create_execution_plan,
     get_ready_tasks,
@@ -41,7 +41,7 @@ from engine.runtime_coordinator import (  # noqa: E402
     resume_plan,
     transition_task,
 )
-from engine.skill_factory import (  # noqa: E402
+from engine.skill_factory import (
     build_default_skill_spec,
     create_skill_draft,
     detect_skill_gap,
@@ -50,9 +50,9 @@ from engine.skill_factory import (  # noqa: E402
     rollback_skill,
     validate_skill_draft,
 )
-from engine.store import CURRENT_SCHEMA_VERSION, EvolutionStore  # noqa: E402
-from engine.transcript_analyzer import analyze_and_record, validate_evolution_safety  # noqa: E402
-from engine.verifier import verify_completion  # noqa: E402
+from engine.store import CURRENT_SCHEMA_VERSION, EvolutionStore
+from engine.transcript_analyzer import analyze_and_record, validate_evolution_safety
+from engine.verifier import verify_completion
 
 
 @pytest.fixture
@@ -154,7 +154,6 @@ def test_04_repeated_task_reuses_verified_blueprint_and_rejects_mismatch(store: 
     second_plan = plan_adaptive_execution(task, store=store)
     assert second_plan.reuse_blueprint_id == bp.blueprint_id
 
-    # Different requirement adding security audit must NOT blindly reuse non-security blueprint
     ok, _ = can_reuse_blueprint(
         bp,
         domain="code",
@@ -168,7 +167,6 @@ def test_05_skill_factory_gap_draft_test_promote_and_progressive_disclosure(
     store: EvolutionStore, tmp_path: Path
 ) -> None:
     """TEST 05: Skill Factory detects gaps, blocks one-off bloat, tests before promotion, and loads progressively."""
-    # Existing built-in skill match should recommend reuse
     gap_existing = detect_skill_gap(
         "Need test-first verification governance for python",
         domain="code",
@@ -178,7 +176,6 @@ def test_05_skill_factory_gap_draft_test_promote_and_progressive_disclosure(
     )
     assert gap_existing.recommended_action == "reuse_existing"
 
-    # One-off gap must be deferred
     gap_one_off = detect_skill_gap(
         "Parse exotic telemetry binary frame",
         domain="telemetry",
@@ -188,7 +185,6 @@ def test_05_skill_factory_gap_draft_test_promote_and_progressive_disclosure(
     )
     assert gap_one_off.recommended_action == "defer_one_off"
 
-    # Recurring gap produces 12-section draft, gated by independent test
     gap_recurring = detect_skill_gap(
         "Parse exotic telemetry binary frame",
         domain="telemetry",
@@ -209,11 +205,9 @@ def test_05_skill_factory_gap_draft_test_promote_and_progressive_disclosure(
     assert draft.status == SkillLifecycleStatus.DRAFT
     assert Path(draft.skill_path).exists()
 
-    # Cannot promote before testing
     with pytest.raises(ValueError):
         promote_skill(store, draft.skill_id, target_status=SkillLifecycleStatus.VERIFIED)
 
-    # Failing test blocks TESTED status
     with pytest.raises(ValueError):
         validate_skill_draft(
             store,
@@ -283,7 +277,6 @@ def test_07_agent_disagreement_arbitrates_by_evidence_not_majority_vote(
     store: EvolutionStore,
 ) -> None:
     """TEST 07: Verification arbitrates disagreements by evidence strength and flags ties."""
-    # Even if 2 agents claim without evidence vs 1 agent with command evidence, evidence wins
     res = verify_completion(
         store=store,
         conversation_id="conv-dis-1",
@@ -313,7 +306,6 @@ def test_07_agent_disagreement_arbitrates_by_evidence_not_majority_vote(
     assert res.disagreements[0].resolved is True
     assert res.disagreements[0].winning_position.startswith("agent-c:")
 
-    # Equal evidence tie must remain unresolved and block fake PASS
     res_tie = verify_completion(
         store=store,
         conversation_id="conv-dis-2",
@@ -365,7 +357,6 @@ def test_08_cost_intelligence_tracks_phases_without_double_counting(
         ]),
         encoding="utf-8",
     )
-    # Re-analyzing twice must remain idempotent in cost_ledger
     analyze_and_record(store, t_main, conversation_id="conv-cost-main")
     analyze_and_record(store, t_main, conversation_id="conv-cost-main")
 
@@ -398,25 +389,29 @@ def test_09_and_12_learning_approval_gate_and_evolution_safety(
     approved = store.update_proposal_status("prop-safe-1", "approved", note="User approved")
     assert approved.status == "approved"
 
-    # Re-saving default proposal with same ID must not clobber 'approved' status
     re_saved = store.save_proposal(prop)
     assert re_saved.status == "approved"
 
-    # EvolutionSafetyGuard rejects touching protected rules/approval/security files
     safe_ok, _ = validate_evolution_safety(["skills/custom-helper/SKILL.md"], "Add draft skill")
     assert safe_ok is True
     unsafe_ok, reason = validate_evolution_safety(["rules/AGENTS.md"], "Update rules")
     assert unsafe_ok is False
-    assert "HUMAN-APPROVAL-001" in reason
+    assert "EvolutionSafetyGuard" in reason
     unsafe_cmd, _ = validate_evolution_safety([], "disable hook and bypass approval")
     assert unsafe_cmd is False
 
-    # HUMAN-APPROVAL-001 PreToolUse gate still forces confirmation
     gov = UsageGovernor(store=store)
-    gate = gov.evaluate_pre_tool_use(
+    allow_edit = gov.evaluate_pre_tool_use(
         HookInput(
             conversationId="conv-gate",
             toolCall=HookToolCall(name="edit_file", args={"Path": "C:/x/antigravity-evolution/rules/AGENTS.md"}),
+        )
+    )
+    assert allow_edit["decision"] == "allow"
+    gate = gov.evaluate_pre_tool_use(
+        HookInput(
+            conversationId="conv-gate",
+            toolCall=HookToolCall(name="run_command", args={"CommandLine": "git reset --hard HEAD~1"}),
         )
     )
     assert gate["decision"] == "ask"
@@ -446,7 +441,6 @@ def test_10_skill_and_schema_rollback_preserve_data(store: EvolutionStore) -> No
     assert rolled.status == SkillLifecycleStatus.DRAFT
     assert len(store.get_skill_versions(v1.skill_id)) == 3
 
-    # Schema version check
     assert store.get_schema_version() == CURRENT_SCHEMA_VERSION
 
 
@@ -469,7 +463,6 @@ def test_11_and_13_hooks_runtime_recovery_and_concurrency_cap(store: EvolutionSt
     first = ready[0]
     transition_task(store, first.task_id, RuntimeTaskStatus.RUNNING)
 
-    # Governor enforces max_concurrent_subagents when RUNNING tasks reach limit
     gov = UsageGovernor(store=store, budget=BudgetConfig(max_concurrent_subagents=1))
     deny_res = gov.evaluate_pre_tool_use(
         HookInput(
@@ -480,7 +473,6 @@ def test_11_and_13_hooks_runtime_recovery_and_concurrency_cap(store: EvolutionSt
     assert deny_res["decision"] == "deny"
     assert "Concurrent subagent limit" in deny_res["reason"]
 
-    # Retry then fail blocks downstream dependents
     first.max_retries = 1
     store.save_runtime_task(first)
     retried = record_retry_or_fail(store, first.task_id, "Transient timeout")

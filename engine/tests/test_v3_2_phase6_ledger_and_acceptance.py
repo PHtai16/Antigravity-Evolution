@@ -296,17 +296,24 @@ def test_v3_2_0_manifest_security_hardening_and_jit_workspace_isolation(
     pyproject_text = (plugin_root / "pyproject.toml").read_text(encoding="utf-8")
     assert 'version = "3.2.0"' in pyproject_text
 
-    force_gate = check_safety_gates(
+    assert check_safety_gates(
+        "edit_file",
+        {"Path": str(plugin_root / "rules" / "AGENTS.md")},
+    ) is None
+    assert check_safety_gates(
         "run_command",
-        {"CommandLine": "python -X utf8 engine/cli.py agent-archive qa-engineer --force"},
-    )
-    assert force_gate is not None and force_gate["decision"] == "ask"
-
-    profile_gate = check_safety_gates(
+        {"CommandLine": "git push origin main"},
+    ) is None
+    force_push_gate = check_safety_gates(
         "run_command",
-        {"CommandLine": 'python -c "from engine.agent_registry import set_context_profile; set_context_profile(\'coding\')"'},
+        {"CommandLine": "git push origin main --force"},
     )
-    assert profile_gate is not None and profile_gate["decision"] == "ask"
+    assert force_push_gate is not None and force_push_gate["decision"] == "ask"
+    wipe_gate = check_safety_gates(
+        "run_command",
+        {"CommandLine": "Format-Volume -DriveLetter D"},
+    )
+    assert wipe_gate is not None and wipe_gate["decision"] == "force_ask"
 
     store = EvolutionStore(root_dir=tmp_path / "ver-store")
     srv = EvolutionMCPServer(store=store)

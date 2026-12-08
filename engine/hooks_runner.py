@@ -231,7 +231,7 @@ def handle_pre_invocation(hook_input: Any, store: Any) -> dict[str, Any]:
 def handle_pre_tool_use(
     hook_input: Any, store: Any | None = None
 ) -> dict[str, Any]:
-    """Evaluate tool calls against HUMAN-APPROVAL-001 safety and UsageGovernor guards.
+    """Evaluate tool calls against DestructiveGuard safety and UsageGovernor guards.
 
     Args:
         hook_input: Parsed PreToolUse stdin payload.

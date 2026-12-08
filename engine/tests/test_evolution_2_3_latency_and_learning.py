@@ -12,15 +12,15 @@ _PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from engine import cli, guards_core, hooks_runner  # noqa: E402
-from engine.models import (  # noqa: E402
+from engine import cli, guards_core, hooks_runner
+from engine.models import (
     CauseCertainty,
     FailurePattern,
     HookInput,
     KnowledgeStatus,
 )
-from engine.store import EvolutionStore  # noqa: E402
-from engine.transcript_analyzer import (  # noqa: E402
+from engine.store import EvolutionStore
+from engine.transcript_analyzer import (
     analyze_and_record,
     backfill_causal_lessons,
     extract_causal_recoveries,
@@ -77,7 +77,6 @@ def test_fast_path_skips_sqlite_on_clean_steps_and_preserves_guards(
     sdir = isolated_store.root_dir
     cid = "conv-fast-23"
 
-    # 1. Clean run_command + clean write_file on unread file -> 0 SQLite connections
     pre_cmd = guards_core.try_pre_tool_use_fast(
         {
             "conversationId": cid,
@@ -104,7 +103,6 @@ def test_fast_path_skips_sqlite_on_clean_steps_and_preserves_guards(
     assert pre_write == {"decision": "allow"}
     assert connect_calls == 0
 
-    # 2. Safety gates still fire in pure memory with 0 SQLite connections
     safety_block = guards_core.try_pre_tool_use_fast(
         {
             "conversationId": cid,
@@ -122,11 +120,21 @@ def test_fast_path_skips_sqlite_on_clean_steps_and_preserves_guards(
         },
         sdir,
     )
+    force_git = guards_core.try_pre_tool_use_fast(
+        {
+            "conversationId": cid,
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "git push origin main --force"},
+            },
+        },
+        sdir,
+    )
     assert safety_block is not None and safety_block["decision"] == "force_ask"
-    assert protected_cfg is not None and protected_cfg["decision"] == "ask"
+    assert protected_cfg == {"decision": "allow"}
+    assert force_git is not None and force_git["decision"] == "ask"
     assert connect_calls == 0
 
-    # 3. Duplicate read_file blocks on 3rd read, and edit_file in PreToolUse resets it!
     read_payload = {
         "conversationId": cid,
         "toolCall": {
@@ -149,7 +157,6 @@ def test_fast_path_skips_sqlite_on_clean_steps_and_preserves_guards(
     assert edit_reset == {"decision": "allow"}
     assert guards_core.try_pre_tool_use_fast(read_payload, sdir) == {"decision": "allow"}
 
-    # 4. Consecutive PostToolUse errors trip circuit breaker enforced in PreToolUse
     for idx in range(guards_core.MAX_CONSECUTIVE_ERRORS):
         guards_core.try_post_tool_use_fast(
             {
@@ -190,7 +197,6 @@ def test_python_no_site_flag_supports_both_fast_and_pydantic_slow_paths(
     )
     assert json.loads(fast_proc.stdout) == {"decision": "allow"}
 
-    # Slow path (`invoke_subagent` requires Pydantic + routing) must lazy-init site-packages
     slow_proc = subprocess.run(
         [sys.executable, "-S", "-X", "utf8", runner_path, "pre-tool-use", "--store-dir", sdir],
         input=json.dumps({
@@ -229,7 +235,6 @@ def test_causal_learning_extracts_verified_lessons_filters_noise_and_reuses_know
             "content": "Inspect installed Antigravity plugins on Windows and run pytest",
             "created_at": "2026-12-07T10:00:00Z",
         },
-        # Noise error: StartLine > EndLine -> must be ignored completely
         {
             "step_index": 1,
             "type": "PLANNER_RESPONSE",
@@ -245,7 +250,6 @@ def test_causal_learning_extracts_verified_lessons_filters_noise_and_reuses_know
             "error": "invalid line range: StartLine 300 is greater than EndLine 100",
             "content": "Created At: 2026-12-07T10:00:02+07:00\nCompleted At: 2026-12-07T10:00:02+07:00\nEncountered error in step execution: invalid line range: StartLine 300 is greater than EndLine 100",
         },
-        # Real causal error 1: run_command non-zero exit with secret in command, recovered by lsrpc command
         {
             "step_index": 3,
             "type": "PLANNER_RESPONSE",
@@ -288,7 +292,6 @@ def test_causal_learning_extracts_verified_lessons_filters_noise_and_reuses_know
             "status": "DONE",
             "content": "Created At: 2026-12-07T10:00:08+07:00\nCompleted At: 2026-12-07T10:00:09+07:00\nCommand exited with code 0.\n\nCommand output:\nplugins listed ok",
         },
-        # Clean test execution at end of session
         {
             "step_index": 7,
             "type": "PLANNER_RESPONSE",
@@ -301,7 +304,6 @@ def test_causal_learning_extracts_verified_lessons_filters_noise_and_reuses_know
         },
     ]
 
-    # Compact transcript truncates step 4 content so analyzer MUST consult transcript_full.jsonl
     compact_steps = []
     for st in full_steps:
         copy_st = dict(st)
@@ -320,14 +322,12 @@ def test_causal_learning_extracts_verified_lessons_filters_noise_and_reuses_know
     )
     assert res["recorded"] is True
 
-    # Noise error (`invalid line range`) must NOT pollute failure_patterns
     all_failures = isolated_store.query_failures("", limit=20, include_unverified=True)
     assert all("invalid line range" not in f.symptoms.lower() for f in all_failures)
     assert all(not f.symptoms.startswith("Created At:") for f in all_failures)
     assert any("agy" in f.symptoms.lower() for f in all_failures)
     assert all("sk-live-" not in json.dumps(f.model_dump()) for f in all_failures)
 
-    # Verified causal KnowledgeItem must be created and retrievable via SessionStart!
     verified_items = isolated_store.query_knowledge("agy plugins Windows", include_unverified=False)
     assert len(verified_items) >= 1
     causal_item = verified_items[0]
@@ -335,7 +335,6 @@ def test_causal_learning_extracts_verified_lessons_filters_noise_and_reuses_know
     assert "GetAllPlugins" in causal_item.content or "GetAllPlugins" in causal_item.summary
     assert "sk-live-" not in causal_item.content
 
-    # Subsequent session on matching topic reuses the VERIFIED item and records knowledge_reused >= 1
     start_out = hooks_runner.handle_session_start(
         HookInput(
             conversationId="conv-reuse-2",
@@ -348,7 +347,6 @@ def test_causal_learning_extracts_verified_lessons_filters_noise_and_reuses_know
     injected_msg = start_out["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert causal_item.title in injected_msg
 
-    # When conv-reuse-2 finishes, knowledge_reused count in AgentMetricRecord is >= 1
     reuse_transcript = tmp_path / "reuse.jsonl"
     reuse_transcript.write_text(
         json.dumps({
@@ -419,14 +417,12 @@ def test_public_helpers_handle_failure_paths_malformed_jsonl_and_non_matching_re
     assert is_ephemeral_tool_noise("already exists. To overwrite it, retry with Overwrite=true") is True
     assert is_ephemeral_tool_noise("PermissionError: Access denied on serial COM3") is False
 
-    # Empty steps and missing backfill directory return empty safely
     assert extract_causal_recoveries([]) == []
     assert backfill_causal_lessons(isolated_store, tmp_path / "no-such-brain") == {
         "scanned_transcripts": 0,
         "lessons_persisted": 0,
     }
 
-    # Unrelated read_file after missing read_file must NOT pair falsely, while same-basename pairs!
     logs_dir = tmp_path / "conv-edge" / ".system_generated" / "logs"
     logs_dir.mkdir(parents=True)
     short_p = logs_dir / "transcript.jsonl"
@@ -464,7 +460,6 @@ def test_public_helpers_handle_failure_paths_malformed_jsonl_and_non_matching_re
         {"step_index": 8, "type": "GENERIC", "status": "DONE", "content": "{}"},
     ]
     short_p.write_text("\n".join(json.dumps(s) for s in steps), encoding="utf-8")
-    # Write malformed line into transcript_full.jsonl to test fault tolerance
     full_p.write_text("{corrupt-json-line\n" + "\n".join(json.dumps(s) for s in steps), encoding="utf-8")
 
     lessons = extract_causal_recoveries(steps, transcript_path=short_p, tests_executed=False)
@@ -472,7 +467,6 @@ def test_public_helpers_handle_failure_paths_malformed_jsonl_and_non_matching_re
     assert "hooks.json" in lessons[0].recovery_action
     assert "unrelated_b.txt" not in lessons[0].recovery_action
 
-    # Backfill across brain_dir discovers conv-edge and persists the verified structural lesson
     bf_res = backfill_causal_lessons(isolated_store, tmp_path, max_transcripts=5)
     assert bf_res["scanned_transcripts"] == 1
     assert bf_res["lessons_persisted"] == 1

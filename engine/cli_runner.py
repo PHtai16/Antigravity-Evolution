@@ -83,7 +83,7 @@ class ManagedCLIRunner:
             return _m.CLIRunOutcome(
                 succeeded=False,
                 exit_code=1,
-                stderr="HUMAN-APPROVAL-001: ManagedCLIRunner blocked prompt targeting protected/destructive action.",
+                stderr="DestructiveGuard: ManagedCLIRunner blocked prompt targeting destructive disk/git-history command.",
                 error_class="non_retryable_permission",
                 session_id=session_id or "",
             )

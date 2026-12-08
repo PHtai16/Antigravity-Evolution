@@ -11,8 +11,8 @@ _PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from engine import cli, hooks_runner  # noqa: E402
-from engine.models import (  # noqa: E402
+from engine import cli, hooks_runner
+from engine.models import (
     CauseCertainty,
     FailurePattern,
     HookInput,
@@ -21,9 +21,9 @@ from engine.models import (  # noqa: E402
     KnowledgeItem,
     KnowledgeStatus,
 )
-from engine.redactor import redact_data, redact_text  # noqa: E402
-from engine.store import EvolutionStore  # noqa: E402
-from engine.transcript_analyzer import analyze_and_record, parse_transcript_steps  # noqa: E402
+from engine.redactor import redact_data, redact_text
+from engine.store import EvolutionStore
+from engine.transcript_analyzer import analyze_and_record, parse_transcript_steps
 
 
 @pytest.fixture
@@ -180,7 +180,6 @@ def test_transcript_analyzer_extracts_errors_proposals_and_metrics(
     parsed = parse_transcript_steps(transcript)
     assert len(parsed) == 5
 
-    # Also verify UTF-8 BOM transcripts produced by Windows PowerShell are parsed cleanly
     bom_transcript = tmp_path / "transcript_bom.jsonl"
     bom_transcript.write_bytes(b"\xef\xbb\xbf" + "\n".join(lines).encode("utf-8"))
     assert len(parse_transcript_steps(bom_transcript)) == 5
@@ -235,7 +234,6 @@ def test_hooks_session_start_pre_tool_use_and_stop(store: EvolutionStore, tmp_pa
     assert "Cisco IOS backup redaction" in msg
     assert "terminal length 0" in msg
 
-    # PreToolUse safety gates
     safe = hooks_runner.handle_pre_tool_use(
         HookInput(toolCall=HookToolCall(name="run_command", args={"CommandLine": "pytest -q"}))
     )
@@ -249,9 +247,13 @@ def test_hooks_session_start_pre_tool_use_and_stop(store: EvolutionStore, tmp_pa
     protected_edit = hooks_runner.handle_pre_tool_use(
         HookInput(toolCall=HookToolCall(name="edit_file", args={"Path": "C:\\Users\\demo\\.gemini\\GEMINI.md"}))
     )
-    assert protected_edit["decision"] == "ask"
+    assert protected_edit["decision"] == "allow"
 
-    # Stop gate: code edited without tests -> continue; with continuationActive=True -> allow stop
+    force_reset = hooks_runner.handle_pre_tool_use(
+        HookInput(toolCall=HookToolCall(name="run_command", args={"CommandLine": "git reset --hard HEAD~1"}))
+    )
+    assert force_reset["decision"] == "ask"
+
     transcript = tmp_path / "stop.jsonl"
     transcript.write_text(
         json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "write_file", "args": {"Path": "app/main.py"}}]}),

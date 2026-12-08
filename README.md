@@ -36,7 +36,7 @@ Antigravity Evolution sinh ra để từ **một prompt yêu cầu đơn giản*
 - **Skill Ecosystem Registry & Progressive Discovery (`v3.0.0`)**: Scans `~/.agents/skills`, `~/.gemini/config/skills`, and plugin bundles (`cli.py skill-audit` / `skill-discover`), detects broken markdown references and overlapping triggers, and routes tasks to a single canonical skill per functional cluster.
 - **MCP Lifecycle & Manifest Schema Auditor (`v3.0.0`)**: Verifies `plugin.json` schema compliance, detects decoupled or duplicate MCP servers (`cli.py mcp-audit`), stages backed-up plugin `mcp_config.json` migrations, and tests stdio startup, reconnect, crash resilience, and zero-orphan process cleanup.
 - **Prompt-Fingerprinted `python -S` Fast-Path Hooks & Native Side Pane `MCP App`**: Preserves zero-SQLite `.guard_flags` fast paths on `PreInvocation`, `PreToolUse`, and `PostToolUse`, plus the Side Pane `Evolution` dashboard (`0` extra mutation tool bloat in AI model context).
-- **Proportional Complexity Governance (Levels 1–3)**: Reconciles minimal-diff discipline (Level 1 Simple) with boundary-only Pydantic validation (Level 2 Normal) and full migration/rollback rigor (Level 3 Critical) alongside `ENG-TEST-001` and `HUMAN-APPROVAL-001`.
+- **Proportional Complexity Governance (Levels 1–3)**: Reconciles minimal-diff discipline (Level 1 Simple) with boundary-only Pydantic validation (Level 2 Normal) and full migration/rollback rigor (Level 3 Critical) alongside `ENG-TEST-001` and `DestructiveGuard` (blocking irreversible disk wipes and `force-push`/`hard-reset` with zero file-edit approval friction).
 
 ---
 

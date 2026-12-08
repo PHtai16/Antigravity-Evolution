@@ -185,7 +185,7 @@ class UsageGovernor:
         self.budget = budget or BudgetConfig()
 
     def _check_safety_gates(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
-        """Preserve mandatory HUMAN-APPROVAL-001 safety gates before governance rules."""
+        """Preserve DestructiveGuard checks before governance rules."""
         return _shared_check_safety_gates(tool_name, args)
 
     def _evaluate_read_file(self, state: SessionState, args: dict[str, Any]) -> dict[str, Any]:
@@ -226,7 +226,7 @@ class UsageGovernor:
         ):
             return {
                 "decision": "ask",
-                "reason": "HUMAN-APPROVAL-001: Subagent delegation references protected configs, approval bypass, or destructive commands.",
+                "reason": "DestructiveGuard: Subagent delegation contains destructive disk/history commands or guard-bypass instructions.",
             }
 
         if (

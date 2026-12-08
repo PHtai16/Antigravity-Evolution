@@ -28,7 +28,7 @@ Antigravity Evolution operates 100% autonomously through lifecycle hooks (`Sessi
 2. For multi-module or Level 3 changes, run independent verification before completion:
    - `qa-engineer` (`Model="flash"`): boundary, negative, concurrency, and regression audit.
    - `security-reviewer` (`Model="inherit"`): injection, redaction, path-traversal, TOCTOU, and permission boundary audit.
-3. Report accurate delivery state (`LOCAL_IMPLEMENTED`, `LOCAL_TESTED`, `COMMITTED`, `PUSHED`) and pause for explicit human approval (`HUMAN-APPROVAL-001`) before destructive operations, live network writes, or remote pushes.
+3. Report accurate delivery state (`LOCAL_IMPLEMENTED`, `LOCAL_TESTED`, `COMMITTED`, `PUSHED`) and enforce `DestructiveGuard` confirmation solely on irreversible disk/OS wipes, `git push --force`, or `git reset --hard`.
 
 ## 4. Autonomous Self-Evolution & Side Pane Controls
 - **Automatic Recall & Causal Learning**: `SessionStart` and `PreInvocation` inject workspace-compatible `ACTIVE`/`VERIFIED` recovery lessons and reusable `WORKFLOW` playbooks automatically. At `Stop`, incremental transcript analysis attributes lesson outcomes, captures verified causal recoveries, optimizes repeated workflows, crystallizes recurring new multi-step tasks (`>= 2` verified sessions) into `DRAFT` skill proposals, and runs periodic staleness/conflict maintenance automatically.

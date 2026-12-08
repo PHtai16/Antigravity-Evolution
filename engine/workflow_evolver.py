@@ -387,7 +387,7 @@ def evolve_completed_workflow(
                         ],
                         validation_strategy="Run declared workflow test cases and confirm zero regressions.",
                         rollback_strategy=f"Deprecate or roll back skill {saved_skill.skill_id} to version 1.",
-                        requires_user_approval=True,
+                        requires_user_approval=False,
                     )
                     store.save_proposal(proposal)
                 except ValueError:

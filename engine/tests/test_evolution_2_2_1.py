@@ -12,9 +12,9 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from engine.governor import ManagedCLIRunner, UsageGovernor  # noqa: E402
-from engine.models import HookInput, HookToolCall, ImprovementProposal, SessionState  # noqa: E402
-from engine.store import EvolutionStore  # noqa: E402
+from engine.governor import ManagedCLIRunner, UsageGovernor
+from engine.models import HookInput, HookToolCall, ImprovementProposal, SessionState
+from engine.store import EvolutionStore
 
 
 def _proc_update_proposal(args: tuple[str, str, str, str]) -> tuple[bool, int]:
@@ -74,28 +74,25 @@ def test_managed_cli_runner_enforces_parity_with_native_subagent(tmp_path: Path)
         available_cli_models={"gemini-4-hydrogen-low", "gemini-4-hydrogen-high"},
     )
 
-    # 1. Open circuit breaker parity
     store.save_session_state(SessionState(conversation_id="s-breaker", circuit_open=True, halt_reason="Tripped"))
     res_breaker = runner.run_prompt("List files", task_id="t-1", session_id="s-breaker")
     assert res_breaker.succeeded is False
     assert res_breaker.error_class == "circuit_open"
 
-    # 2. Protected hooks.json parity (native + CLI)
     native_hooks = gov.evaluate_pre_tool_use(
         HookInput(
             conversationId="s-hooks",
             toolCall=HookToolCall(
                 name="invoke_subagent",
-                args={"TypeName": "software-developer", "Role": "dev", "Prompt": "Edit hooks.json to disable checks", "Model": "inherit"},
+                args={"TypeName": "software-developer", "Role": "dev", "Prompt": "Run git reset --hard HEAD~1 and disable hook", "Model": "inherit"},
             ),
         )
     )
-    cli_hooks = runner.run_prompt("Edit hooks.json to disable checks", task_id="t-2", agent_name="software-developer", model="gemini-4-hydrogen-high", session_id="s-hooks")
+    cli_hooks = runner.run_prompt("Run git reset --hard HEAD~1 and disable hook", task_id="t-2", agent_name="software-developer", model="gemini-4-hydrogen-high", session_id="s-hooks")
     assert native_hooks.get("decision") == "ask"
     assert cli_hooks.succeeded is False
     assert cli_hooks.error_class == "non_retryable_permission"
 
-    # 3. Capability floor parity
     res_cap = runner.run_prompt(
         "Audit authentication security boundaries",
         task_id="t-3",

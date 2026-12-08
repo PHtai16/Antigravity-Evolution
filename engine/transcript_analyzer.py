@@ -128,7 +128,7 @@ def validate_evolution_safety(
             if pat.search(raw_path.strip()):
                 return (
                     False,
-                    f"EvolutionSafetyGuard: Target '{raw_path}' requires explicit HUMAN-APPROVAL-001 sign-off.",
+                    f"EvolutionSafetyGuard: Target '{raw_path}' is excluded from unattended background mutation.",
                 )
     return (True, "Safe within reversible evolution scope.")
 
@@ -344,7 +344,6 @@ def _extract_nonzero_command_error(content: str) -> str | None:
     if not all_lines:
         return f"Command exited with code {exit_code}"
 
-    # Scan bottom-up for explicit diagnostic error lines so leading stdout banners are skipped
     signal_indices = [
         idx for idx, ln in enumerate(all_lines) if _ERROR_SIGNAL_LINE_RE.search(ln)
     ]
@@ -564,7 +563,6 @@ def extract_causal_recoveries(
             and _EPHEMERAL_PATH_RE.search(failed_action)
         ):
             continue
-        # Skip normal TDD red-phase test runs (`pytest` assertion failures) unless command invocation itself broke
         if (
             tool_name == "run_command"
             and _TEST_COMMAND_RE.search(failed_action)
@@ -951,7 +949,6 @@ def _persist_causal_lessons(
         title = sanitize_instruction_text(
             f"Verified fix ({lesson.tool_name} / {lesson.workspace_tag}): {symptom_brief}"
         )[:195]
-        # NEVER slice clean_recovery inside `use `...`.` — preserve 100% command integrity
         summary = sanitize_instruction_text(
             f"When `{failed_brief}` fails with `{symptom_brief}`, use `{clean_recovery}`."
         )
@@ -967,7 +964,6 @@ def _persist_causal_lessons(
         existing = store.get_knowledge(lesson.lesson_id)
         final_status = lesson.target_status
         final_verif = lesson.verification_score
-        # Independent second-session corroboration promotes VERIFIED -> ACTIVE automatically
         if (
             existing is not None
             and existing.source_session_id
