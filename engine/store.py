@@ -17,6 +17,7 @@ from engine.causal_learning import (
     compute_environment_fit,
     evaluate_causal_link,
     extract_embedded_recovery_command,
+    infer_workspace_scope,
     inspect_command_integrity,
     sanitize_instruction_text,
 )
@@ -123,18 +124,56 @@ def _sanitize_slug(name: str) -> str:
     return slug or "unnamed-skill"
 
 
+_TECH_2CHAR_ALLOWLIST: frozenset[str] = frozenset(
+    {"rg", "uv", "go", "js", "ts", "py", "sh", "db", "ci", "ip", "os", "ui", "vm", "ai"}
+)
+_RETRIEVAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "this", "that", "from", "into", "when", "what", "how",
+        "why", "who", "where", "which", "can", "you", "are", "was", "were", "not", "have",
+        "has", "had", "will", "would", "should", "could", "use", "using", "used", "about",
+        "after", "before", "then", "than", "also", "just", "more", "some", "any", "all",
+        "cho", "của", "và", "các", "những", "một", "hai", "này", "đó", "khi", "nếu", "thì",
+        "mới", "còn", "cần", "đã", "đang", "sẽ", "không", "chưa", "rồi", "làm", "việc",
+        "công", "yêu", "cầu", "câu", "hỏi", "đưa", "ra", "vào", "lên", "xuống", "thêm",
+        "bắt", "đầu", "sau", "lần", "thấy", "vấn", "đề", "giải", "quyết", "như", "nào",
+        "tới", "rõ", "ràng", "hãy", "muốn", "để", "với", "trong", "ngoài", "trên", "dưới",
+        "phản", "biện", "điều", "phối", "kiểm", "tra", "xem", "thử", "ổn", "chậm", "nhanh",
+        "kĩ", "kỹ", "năng", "học", "bây", "giờ", "hiện", "tại", "bước", "quy", "trình",
+    }
+)
+_GENERIC_META_TERMS: frozenset[str] = frozenset(
+    {
+        "skill", "skills", "subagent", "subagents", "agent", "agents", "tool", "tools",
+        "file", "files", "code", "test", "tests", "hook", "hooks", "rule", "rules", "plan",
+        "task", "tasks", "step", "steps", "run", "check", "update", "fix", "error",
+    }
+)
+
+
+def _extract_search_terms(keywords: str) -> list[str]:
+    """Extract Unicode-intact technical search tokens matching FTS5 unicode61 word boundaries."""
+    raw_tokens = re.findall(r"\w+", (keywords or "").lower(), flags=re.UNICODE)
+    cleaned: list[str] = []
+    for raw in raw_tokens:
+        tok = raw.strip("_")
+        if not tok or tok.isdigit() or tok in _RETRIEVAL_STOPWORDS:
+            continue
+        if len(tok) < 3 and tok not in _TECH_2CHAR_ALLOWLIST:
+            continue
+        cleaned.append(tok)
+    return list(dict.fromkeys(cleaned))[:24]
+
+
 def _build_fts5_or_query(keywords: str) -> str:
-    """Tokenize free-form keywords or stderr text into a safe FTS5 OR expression.
-
-    Args:
-        keywords: Raw user prompt or diagnostic error string.
-
-    Returns:
-        Quoted FTS5 OR query string, or empty string when no >=2-char tokens exist.
-    """
-    raw_tokens = re.findall(r"[A-Za-z0-9_]{2,}", keywords.lower())
-    unique_tokens = list(dict.fromkeys(raw_tokens))[:24]
-    return " OR ".join(f'"{tok}"' for tok in unique_tokens)
+    """Tokenize free-form keywords or stderr text into a safe FTS5 OR expression."""
+    terms = [
+        re.sub(r"[^a-z0-9_]", "", tok)
+        for tok in _extract_search_terms(keywords)
+        if tok.isascii()
+    ]
+    valid = [t for t in dict.fromkeys(terms) if len(t) >= 3 or t in _TECH_2CHAR_ALLOWLIST]
+    return " OR ".join(f'"{tok}"' for tok in valid)
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -1513,7 +1552,16 @@ class EvolutionStore:
             else [KnowledgeStatus.ACTIVE.value, KnowledgeStatus.VERIFIED.value]
         )
         placeholders = ",".join("?" for _ in allowed_statuses)
+        has_explicit_query = bool((keywords or "").strip())
+        extracted_terms = _extract_search_terms(keywords)
         fts_expr = _build_fts5_or_query(keywords)
+        if has_explicit_query and not fts_expr:
+            return []
+        all_generic_only = (
+            has_explicit_query
+            and bool(extracted_terms)
+            and all(t in _GENERIC_META_TERMS for t in extracted_terms)
+        )
         tech_token = tech_context.strip().lower()
         scored: list[tuple[tuple[int, float, float, int], KnowledgeItem]] = []
 
@@ -1532,6 +1580,13 @@ class EvolutionStore:
                 rows = conn.execute(sql, params).fetchall()
                 for row in rows:
                     item = self._row_to_knowledge(row)
+                    if all_generic_only:
+                        header_blob = f"{item.title} {' '.join(item.tags)}".lower()
+                        if not any(
+                            re.search(rf"(?<![a-z0-9_]){re.escape(gt)}(?![a-z0-9_])", header_blob)
+                            for gt in extracted_terms
+                        ):
+                            continue
                     rel_score = float(row["bm25_score"] or 0.0)
                     if tech_token and tech_token in " ".join(item.tech_context).lower():
                         rel_score += 2.5
@@ -1742,8 +1797,15 @@ class EvolutionStore:
                     "SELECT * FROM failure_patterns WHERE certainty != ? ORDER BY occurrence_count DESC, created_at DESC",
                     (CauseCertainty.UNVERIFIED.value,),
                 ).fetchall()
-        terms = [t.lower() for t in re.split(r"[\s,;:/\\]+", keywords.strip()) if len(t) >= 2]
-        results: list[FailurePattern] = []
+        has_explicit_query = bool((keywords or "").strip())
+        terms = _extract_search_terms(keywords) if has_explicit_query else []
+        if has_explicit_query and not terms:
+            return []
+        term_patterns = [
+            (term, re.compile(rf"(?<![\w-]){re.escape(term)}(?![\w-])", re.UNICODE))
+            for term in terms
+        ]
+        scored_failures: list[tuple[tuple[int, int], FailurePattern]] = []
         keys_cache: set[str] = set()
         for row in rows:
             if not keys_cache:
@@ -1768,12 +1830,19 @@ class EvolutionStore:
                 ),
                 created_at=row["created_at"],
             )
+            if not term_patterns:
+                scored_failures.append(((1, pattern.occurrence_count), pattern))
+                continue
             blob = f"{pattern.technology} {pattern.symptoms} {pattern.root_cause} {pattern.resolution}".lower()
-            if not terms or any(term in blob for term in terms):
-                results.append(pattern)
-                if len(results) >= max(1, limit):
-                    break
-        return results
+            matched_terms = [t for t, pat in term_patterns if pat.search(blob)]
+            specific_matches = [t for t in matched_terms if t not in _GENERIC_META_TERMS]
+            if len(matched_terms) >= 2 or len(specific_matches) >= 1:
+                scored_failures.append(
+                    ((len(specific_matches) * 2 + len(matched_terms), pattern.occurrence_count), pattern)
+                )
+
+        scored_failures.sort(key=lambda pair: pair[0], reverse=True)
+        return [pat for _, pat in scored_failures[: max(1, limit)]]
 
     def save_experience(self, record: ExperienceRecord) -> ExperienceRecord:
         """Persist a redacted ExperienceRecord."""
@@ -2909,6 +2978,211 @@ class EvolutionStore:
             "counts": counts,
             "conflicts_marked": conflicts_marked,
             "sample_ids": {k: v[:10] for k, v in details.items() if v},
+        }
+
+    def optimize_knowledge_and_failures_v3_1(
+        self,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Generalize multi-repo environment rules, lock workspace scopes, and deduplicate failures.
+
+        Non-destructively upgrades active/verified items and confirmed failure patterns:
+        1. Consolidates >=2 repo-hardcoded Windows `rg` missing-binary rules into one clean
+           OS-level `KNOWLEDGE` rule (`know-env-win-powershell-no-rg`) and marks clones `SUPERSEDED`.
+        2. Locks repo-specific items and failure patterns to `repo:<slug>` so they never leak
+           into workspaceless chats or unrelated projects.
+        3. Deduplicates near-identical `confirmed`/`probable` failure patterns and replaces
+           repo-hardcoded `rg` failure hints with a clean workspace-agnostic resolution.
+        """
+        with closing(self._connect()) as conn:
+            k_rows = conn.execute(
+                "SELECT * FROM knowledge_items WHERE status IN (?, ?, ?)",
+                (
+                    KnowledgeStatus.ACTIVE.value,
+                    KnowledgeStatus.VERIFIED.value,
+                    KnowledgeStatus.VALIDATED.value,
+                ),
+            ).fetchall()
+            f_rows = conn.execute(
+                "SELECT * FROM failure_patterns WHERE certainty != ? ORDER BY occurrence_count DESC, created_at ASC",
+                (CauseCertainty.UNVERIFIED.value,),
+            ).fetchall()
+
+        rg_re = re.compile(r"the term ['\"]?rg['\"]? is not recognized", re.IGNORECASE)
+        rel_project_test_re = re.compile(
+            r"\btests[\\/](?:quality|runtime|stage_a|e2e|unit|integration)[\\/]",
+            re.IGNORECASE,
+        )
+
+        items = [self._row_to_knowledge(r) for r in k_rows]
+        rg_clones = [
+            it
+            for it in items
+            if it.item_id != "know-env-win-powershell-no-rg"
+            and rg_re.search(f"{it.title} {it.summary} {it.content}")
+        ]
+
+        generalized_created = False
+        superseded_ids: list[str] = []
+        scoped_item_ids: list[str] = []
+
+        if len(rg_clones) >= 2:
+            generalized_created = True
+            superseded_ids = [it.item_id for it in rg_clones]
+            if not dry_run:
+                total_uses = sum(it.usage_count for it in rg_clones)
+                canonical_rg = KnowledgeItem(
+                    item_id="know-env-win-powershell-no-rg",
+                    title="Windows PowerShell missing ripgrep (rg) binary",
+                    category=KnowledgeCategory.TECHNICAL,
+                    artifact_kind=ArtifactKind.KNOWLEDGE,
+                    failure_category=FailureCategory.MISSING_DEPENDENCY.value,
+                    causal_signature="run_command::rg::command_not_found_windows",
+                    status=KnowledgeStatus.VERIFIED,
+                    summary=(
+                        "On Windows PowerShell where `rg` is not installed, use "
+                        "`Get-ChildItem -Recurse -File | Select-String -Pattern \"<regex>\"` "
+                        "or built-in search tools instead of `rg`."
+                    ),
+                    content=(
+                        f"Generalized from {len(rg_clones)} verified Windows PowerShell sessions "
+                        "where `rg` failed with CommandNotFoundException across multiple workspaces."
+                    ),
+                    source="causal_generalizer_v3_1",
+                    tech_context=["windows", "powershell", "run_command", "ripgrep"],
+                    tags=["windows", "powershell", "rg", "environment_rule"],
+                    confidence=0.91,
+                    verification_score=0.90,
+                    environment_fit=1.0,
+                    environment_scope="windows",
+                    certainty=CauseCertainty.CONFIRMED,
+                    verification_evidence=(
+                        f"Corroborated across {len(rg_clones)} independent sessions: "
+                        + ",".join(superseded_ids[:6])
+                    ),
+                    related_item_ids=superseded_ids,
+                    usage_count=total_uses,
+                    last_verified_at=utc_now_iso(),
+                )
+                self.upsert_knowledge(
+                    canonical_rg,
+                    change_description="v3.1 generalization: synthesized multi-repo Windows rg rule",
+                    reason="Consolidated repo-hardcoded rg recovery rules into canonical OS knowledge",
+                )
+                for clone in rg_clones:
+                    clone.status = KnowledgeStatus.SUPERSEDED
+                    clone.related_item_ids = sorted(
+                        set([*clone.related_item_ids, "know-env-win-powershell-no-rg"])
+                    )
+                    self.upsert_knowledge(
+                        clone,
+                        change_description="v3.1 generalization: superseded by know-env-win-powershell-no-rg",
+                        reason="Generalized repeated OS binary rule",
+                    )
+
+        for it in items:
+            if it.item_id in superseded_ids or it.item_id == "know-env-win-powershell-no-rg":
+                continue
+            blob = f"{it.title} {it.summary} {it.content}"
+            inferred_scope = infer_workspace_scope(blob)
+            if not inferred_scope.startswith("repo:") and rel_project_test_re.search(blob):
+                inferred_scope = "repo:project-specific-tests"
+            if inferred_scope.startswith("repo:") and it.environment_scope != inferred_scope:
+                scoped_item_ids.append(it.item_id)
+                if not dry_run:
+                    it.environment_scope = inferred_scope
+                    self.upsert_knowledge(
+                        it,
+                        change_description=f"v3.1 workspace isolation: scoped to {inferred_scope}",
+                        reason="Prevent repo-specific path/test rules from leaking across workspaces",
+                    )
+
+        rg_failures_demoted = 0
+        duplicate_failures_demoted = 0
+        scoped_failures = 0
+        seen_fail_keys: set[str] = set()
+        rg_occurrence_sum = 0
+
+        with closing(self._connect()) as conn, conn:
+            for f_row in f_rows:
+                fid = str(f_row["failure_id"])
+                tech = str(f_row["technology"] or "")
+                symp = str(f_row["symptoms"] or "")
+                res = str(f_row["resolution"] or "")
+                env = str(f_row["environment"] or "windows")
+                occ = int(f_row["occurrence_count"] or 1)
+
+                if fid != "fail-env-win-no-rg" and rg_re.search(symp):
+                    rg_failures_demoted += 1
+                    rg_occurrence_sum += occ
+                    if not dry_run:
+                        conn.execute(
+                            "UPDATE failure_patterns SET certainty = ? WHERE failure_id = ?",
+                            (CauseCertainty.UNVERIFIED.value, fid),
+                        )
+                    continue
+
+                inferred_f_scope = infer_workspace_scope(f"{tech} {symp} {res}")
+                if not inferred_f_scope.startswith("repo:"):
+                    tech_parts = [p.strip().lower() for p in tech.split(",") if p.strip()]
+                    if (
+                        len(tech_parts) >= 2
+                        and tech_parts[1] not in {"windows", "linux", "macos", "darwin", "global", "unknown"}
+                    ):
+                        inferred_f_scope = f"repo:{tech_parts[1]}"
+                target_env = inferred_f_scope if inferred_f_scope.startswith("repo:") else env
+
+                tool_prefix = tech.split(",")[0].strip().lower()
+                norm_symp = re.sub(r"\s+", " ", sanitize_instruction_text(symp).lower()).strip()[:60]
+                f_key = f"{target_env}::{tool_prefix}::{norm_symp}"
+                if f_key in seen_fail_keys:
+                    duplicate_failures_demoted += 1
+                    if not dry_run:
+                        conn.execute(
+                            "UPDATE failure_patterns SET certainty = ? WHERE failure_id = ?",
+                            (CauseCertainty.UNVERIFIED.value, fid),
+                        )
+                    continue
+                seen_fail_keys.add(f_key)
+
+                if target_env != env:
+                    scoped_failures += 1
+                    if not dry_run:
+                        conn.execute(
+                            "UPDATE failure_patterns SET environment = ? WHERE failure_id = ?",
+                            (target_env, fid),
+                        )
+
+        if rg_failures_demoted > 0 and not dry_run:
+            self.save_failure_pattern(
+                FailurePattern(
+                    failure_id="fail-env-win-no-rg",
+                    environment="windows",
+                    technology="run_command,windows",
+                    symptoms=(
+                        "Exit 1: rg : The term 'rg' is not recognized as the name of a cmdlet, "
+                        "function, script file, or operable program."
+                    ),
+                    root_cause="ripgrep (`rg`) is not installed in the Windows PowerShell PATH.",
+                    certainty=CauseCertainty.CONFIRMED,
+                    resolution=(
+                        "Use PowerShell: Get-ChildItem -Recurse -File | Select-String -Pattern \"<regex>\""
+                    ),
+                    verification_method="Generalized from verified multi-session Windows recoveries",
+                    applicability_conditions="Windows PowerShell without ripgrep installed",
+                    related_items=["know-env-win-powershell-no-rg"],
+                    occurrence_count=max(rg_occurrence_sum, 3),
+                )
+            )
+
+        return {
+            "dry_run": dry_run,
+            "generalized_rg_rule_created": generalized_created,
+            "superseded_rg_clones": len(superseded_ids),
+            "workspace_scoped_knowledge": len(scoped_item_ids),
+            "rg_failure_clones_consolidated": rg_failures_demoted,
+            "duplicate_failures_demoted": duplicate_failures_demoted,
+            "workspace_scoped_failures": scoped_failures,
         }
 
     def get_learning_effectiveness_report(self) -> LearningEffectivenessReport:

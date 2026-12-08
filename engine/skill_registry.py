@@ -754,3 +754,119 @@ def discover_skills_for_task(
         if len(selected) >= max(1, max_results):
             break
     return selected
+
+
+def _skill_roots_mtime_signature() -> str:
+    """Compute a fast 3-stat mtime signature across global skill & plugin directories."""
+    home = Path.home()
+    roots = (
+        home / ".agents" / "skills",
+        home / ".gemini" / "config" / "skills",
+        home / ".gemini" / "config" / "plugins",
+    )
+    parts: list[str] = []
+    for root in roots:
+        try:
+            st = root.stat()
+            parts.append(f"{root.name}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{root.name}:0")
+    return "|".join(parts)
+
+
+def resolve_canonical_skill_hint(
+    task_description: str,
+    cache_dir: Path | None = None,
+) -> str:
+    """Return a <160-byte `[Skill Router]` hint in <2ms using mtime-cached ecosystem metadata."""
+    cleaned = (task_description or "").strip()
+    if len(cleaned) < 6:
+        return ""
+
+    store_dir = cache_dir or (Path.home() / ".gemini" / "antigravity" / "evolution-store")
+    cache_file = store_dir / "skill_discovery_cache.json"
+    sig = _skill_roots_mtime_signature()
+    cached_entries: list[dict[str, Any]] | None = None
+
+    if cache_file.exists():
+        try:
+            raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("mtime_sig") == sig and isinstance(raw.get("entries"), list):
+                cached_entries = raw["entries"]
+        except (OSError, json.JSONDecodeError):
+            cached_entries = None
+
+    if cached_entries is None:
+        eco = audit_skill_ecosystem()
+        cached_entries = [
+            {
+                "name": e.name,
+                "domain": e.domain,
+                "purpose": e.purpose[:220],
+                "disposition": e.disposition.value,
+                "canonical_target": e.canonical_target,
+                "overlap_cluster": e.overlap_cluster,
+                "overlap_peers": e.overlap_peers,
+                "broken": bool(e.broken_references),
+            }
+            for e in eco.entries
+            if e.active_in_runtime
+        ]
+        try:
+            store_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(
+                json.dumps({"mtime_sig": sig, "entries": cached_entries}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    task_domain = _infer_skill_domain("", cleaned)
+    terms = [
+        tok.lower()
+        for tok in re.findall(r"[\w-]{3,}", cleaned, flags=re.UNICODE)
+        if tok.isascii()
+        and tok.lower() not in {"the", "and", "for", "this", "with", "that", "from", "run", "write", "skill", "subagent"}
+    ]
+    if not terms and task_domain == "general":
+        return ""
+
+    by_name = {str(item["name"]): item for item in cached_entries}
+    best_score = 0.0
+    best_item: dict[str, Any] | None = None
+
+    for item in by_name.values():
+        if item.get("broken"):
+            continue
+        cand = item
+        if item.get("disposition") in {"MERGE", "REPLACE", "ARCHIVE"}:
+            target = str(item.get("canonical_target") or "")
+            if target in by_name:
+                cand = by_name[target]
+            else:
+                continue
+        if cand.get("broken") or cand.get("disposition") == "DISABLE":
+            continue
+
+        blob = f"{cand['name']} {cand.get('purpose', '')}".lower()
+        hits = sum(
+            1
+            for t in terms
+            if re.search(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])", blob)
+        )
+        dom_bonus = 2.5 if (task_domain != "general" and cand.get("domain") == task_domain) else 0.0
+        keep_bonus = 0.8 if cand.get("disposition") == "KEEP" else 0.0
+        score = hits * 1.2 + dom_bonus + keep_bonus
+        if score > best_score:
+            best_score = score
+            best_item = cand
+
+    if best_item is None or best_score < 3.5:
+        return ""
+
+    peers = [str(p) for p in (best_item.get("overlap_peers") or []) if p and p != best_item["name"]]
+    if peers:
+        return f"[Skill Router] canonical={best_item['name']} skip_overlaps=[{','.join(peers[:3])}]"
+    if best_score >= 4.3:
+        return f"[Skill Router] canonical={best_item['name']}"
+    return ""

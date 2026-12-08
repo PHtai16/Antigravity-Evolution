@@ -534,6 +534,9 @@ def try_post_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> d
     error_text = str(payload.get("error", "") or "")
     cid = str(payload.get("conversationId", ""))
 
+    if tool_name in {"invoke_subagent", "manage_subagents"}:
+        return None  # Delegate subagent lifecycle & RuntimeTask tracking to full governor
+
     if not error_text:
         needs_err_reset = has_guard_flag(store_dir, cid, "err")
         needs_read_reset = (

@@ -22,6 +22,7 @@ from engine.models import (
     CostLedgerEntry,
     HookInput,
     ModelTier,
+    RuntimeTaskNode,
     RuntimeTaskStatus,
     SessionState,
     TaskComplexity,
@@ -40,6 +41,101 @@ _PARALLEL_SHARDABLE_ROLES: frozenset[str] = frozenset({
     "software-developer",
     "network-engineer",
 })
+
+_SUBAGENT_UUID_RE = re.compile(
+    r'"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"',
+    re.IGNORECASE,
+)
+_PROMPT_OWNED_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/][^\s\"'`,;()]+?\.(?:py|ts|tsx|js|jsx|json|md|yaml|yml|toml|sql|html|css|go|rs)\b|"
+    r"\b[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+\.(?:py|ts|tsx|js|jsx|json|md|yaml|yml|toml|sql|html|css|go|rs)\b)"
+)
+
+
+def extract_owned_paths_from_prompt(prompt_text: str) -> list[str]:
+    """Extract normalized candidate target file paths referenced in a subagent delegation prompt."""
+    if not prompt_text:
+        return []
+    found: list[str] = []
+    for raw in _PROMPT_OWNED_PATH_RE.findall(prompt_text):
+        norm = raw.strip().replace("\\", "/").lower()
+        if norm and norm not in found:
+            found.append(norm)
+    return found
+
+
+def _extract_latest_subagent_id(hook_input: HookInput) -> str:
+    """Resolve the spawned child conversationId from toolResponse or transcript tail."""
+    if isinstance(hook_input.toolResponse, dict):
+        cid = str(hook_input.toolResponse.get("conversationId", "")).strip()
+        if cid:
+            return cid
+    elif isinstance(hook_input.toolResponse, str):
+        m_resp = _SUBAGENT_UUID_RE.search(hook_input.toolResponse)
+        if m_resp:
+            return m_resp.group(1)
+
+    if hook_input.transcriptPath:
+        tpath = Path(hook_input.transcriptPath)
+        if tpath.exists():
+            try:
+                size = tpath.stat().st_size
+                with tpath.open("rb") as handle:
+                    handle.seek(max(0, size - 6144))
+                    tail_text = handle.read().decode("utf-8", errors="replace")
+                matches = _SUBAGENT_UUID_RE.findall(tail_text)
+                for candidate in reversed(matches):
+                    if candidate != hook_input.conversationId:
+                        return candidate
+            except OSError:
+                pass
+    return f"sub-{uuid.uuid4().hex[:12]}"
+
+
+def reconcile_running_subagent_tasks(
+    store: EvolutionStore,
+    conversation_id: str,
+    transcript_path: str = "",
+) -> int:
+    """Transition RUNNING subagent RuntimeTasks to COMPLETED once their reply lands in transcript."""
+    if not conversation_id:
+        return 0
+    running = [
+        t
+        for t in store.list_runtime_tasks(conversation_id)
+        if t.status == RuntimeTaskStatus.RUNNING
+    ]
+    if not running or not transcript_path:
+        return 0
+    tpath = Path(transcript_path)
+    if not tpath.exists():
+        return 0
+    try:
+        size = tpath.stat().st_size
+        with tpath.open("rb") as handle:
+            handle.seek(max(0, size - 16384))
+            tail = handle.read().decode("utf-8", errors="replace").lower()
+    except OSError:
+        return 0
+
+    completed_count = 0
+    state = store.get_session_state(conversation_id)
+    state_changed = False
+    for task in running:
+        child_id = (task.child_conversation_id or task.instance_id).strip().lower()
+        if not child_id:
+            continue
+        if f"sender={child_id}" in tail or f'"sender":"{child_id}"' in tail or f'"sender": "{child_id}"' in tail:
+            task.status = RuntimeTaskStatus.COMPLETED
+            store.save_runtime_task(task)
+            completed_count += 1
+            for key in list(state.subagent_owned_paths.keys()):
+                if key.lower() == child_id:
+                    state.subagent_owned_paths.pop(key, None)
+                    state_changed = True
+    if state_changed:
+        store.save_session_state(state)
+    return completed_count
 
 
 _VALID_SUBAGENT_MODELS: frozenset[str] = frozenset({"inherit", "flash_lite", "flash", "pro"})
@@ -168,6 +264,28 @@ class UsageGovernor:
                     f"({len(running_tasks)}/{self.budget.max_concurrent_subagents}). Wait for an active worker to complete."
                 ),
             }
+
+        # Enforce disjoint file ownership across concurrent writer subagents sharing parent workspace
+        if role in _PARALLEL_SHARDABLE_ROLES and workspace_mode == "inherit" and state.subagent_owned_paths:
+            candidate_paths = set(extract_owned_paths_from_prompt(prompt_text))
+            if candidate_paths:
+                running_ids = {
+                    (t.child_conversation_id or t.instance_id)
+                    for t in running_tasks
+                }
+                for owner_id, locked_paths in state.subagent_owned_paths.items():
+                    if running_ids and owner_id not in running_ids:
+                        continue
+                    overlap = sorted(candidate_paths & set(locked_paths))
+                    if overlap:
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"UsageGovernor file ownership conflict: Active subagent '{owner_id}' "
+                                f"already owns {overlap[:3]} in shared 'inherit' workspace. "
+                                "Assign disjoint files or use Workspace='share'/'branch'."
+                            ),
+                        }
 
         raw_model = args.get("Model")
         cleaned_raw_model = str(raw_model).strip().strip('"').lower() if raw_model is not None else ""
@@ -351,8 +469,67 @@ class UsageGovernor:
                     }
             elif tool_name == "invoke_subagent":
                 role = str(args.get("TypeName", "")).strip().lower()
-                if role and role not in state.active_subagents:
-                    state.active_subagents[role] = f"active-{role}"
+                ws_mode = str(args.get("Workspace", "inherit")).strip().lower() or "inherit"
+                prompt_text = f"{args.get('Role', '')} {args.get('Prompt', '')}".strip()
+                child_cid = _extract_latest_subagent_id(hook_input)
+                owned = extract_owned_paths_from_prompt(prompt_text) if role in _PARALLEL_SHARDABLE_ROLES else []
+                if role:
+                    slot_key = (
+                        f"{role}#{len(state.child_conversation_ids) + 1}"
+                        if (role in _PARALLEL_SHARDABLE_ROLES and ws_mode in {"share", "branch"} and role in state.active_subagents)
+                        else role
+                    )
+                    state.active_subagents[slot_key] = child_cid
+                if child_cid not in state.child_conversation_ids:
+                    state.child_conversation_ids.append(child_cid)
+                if owned and ws_mode == "inherit":
+                    state.subagent_owned_paths[child_cid] = owned
+
+                req_tier = _parse_model_tier(str(args.get("Model", ""))) or ModelTier.STRONG
+                self.store.save_runtime_task(
+                    RuntimeTaskNode(
+                        task_id=f"rt-{child_cid[:16]}",
+                        conversation_id=state.conversation_id,
+                        title=str(args.get("Role") or role or "subagent")[:120],
+                        agent_role=role or "subagent",
+                        instance_id=child_cid,
+                        model_tier=req_tier,
+                        status=RuntimeTaskStatus.RUNNING,
+                        workspace_mode=ws_mode,
+                        child_conversation_id=child_cid,
+                        owned_paths=owned,
+                    )
+                )
+                if not child_cid.startswith("sub-"):
+                    child_state = self.store.get_session_state(child_cid)
+                    if not child_state.parent_conversation_id:
+                        child_state.parent_conversation_id = state.conversation_id
+                        self.store.save_session_state(child_state)
+            elif tool_name == "manage_subagents":
+                action = str(args.get("Action", "")).strip().lower()
+                if action == "kill_all":
+                    state.active_subagents.clear()
+                    state.subagent_owned_paths.clear()
+                    for rtask in self.store.list_runtime_tasks(state.conversation_id):
+                        if rtask.status == RuntimeTaskStatus.RUNNING:
+                            rtask.status = RuntimeTaskStatus.CANCELED
+                            self.store.save_runtime_task(rtask)
+                elif action == "kill":
+                    raw_ids = args.get("ConversationIds")
+                    kill_ids = {str(x).strip() for x in raw_ids} if isinstance(raw_ids, list) else set()
+                    if kill_ids:
+                        state.active_subagents = {
+                            k: v for k, v in state.active_subagents.items() if v not in kill_ids and k not in kill_ids
+                        }
+                        for kid in kill_ids:
+                            state.subagent_owned_paths.pop(kid, None)
+                        for rtask in self.store.list_runtime_tasks(state.conversation_id):
+                            if (
+                                rtask.status == RuntimeTaskStatus.RUNNING
+                                and (rtask.child_conversation_id in kill_ids or rtask.instance_id in kill_ids)
+                            ):
+                                rtask.status = RuntimeTaskStatus.CANCELED
+                                self.store.save_runtime_task(rtask)
 
         self.store.save_session_state(state)
         return {}

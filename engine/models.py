@@ -396,6 +396,13 @@ class SessionState(BaseModel):
     skill_loaded_ids: list[str] = Field(default_factory=list)
     compacted_turns: int = Field(default=0, ge=0)
     verification_pending: bool = False
+    parent_conversation_id: str = ""
+    child_conversation_ids: list[str] = Field(default_factory=list)
+    subagent_owned_paths: dict[str, list[str]] = Field(default_factory=dict)
+    last_transcript_line: int = Field(default=0, ge=0)
+    last_transcript_byte_offset: int = Field(default=0, ge=0)
+    prompt_turn_count: int = Field(default=0, ge=0)
+    intake_clarified: bool = False
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -497,6 +504,7 @@ class HookInput(BaseModel):
     initialNumSteps: int = 0
     toolCall: HookToolCall | None = None
     error: str = ""
+    toolResponse: Any = None
     executionNum: int = 0
     terminationReason: str = ""
     fullyIdle: bool = True
@@ -601,6 +609,27 @@ class GitDeliveryState(str, Enum):
     COMMITTED = "COMMITTED"
     PUSHED = "PUSHED"
     REMOTE_VERIFIED = "REMOTE_VERIFIED"
+
+
+class IntakeClarityStatus(str, Enum):
+    """Requirement clarity classification before mutation execution (v3.1 Intake Gate)."""
+
+    CLEAR_TO_EXECUTE = "clear_to_execute"
+    AMBIGUOUS_NEEDS_CLARIFICATION = "ambiguous_needs_clarification"
+    RISKY_ASSUMPTION_NEEDS_CHALLENGE = "risky_assumption_needs_challenge"
+
+
+class IntakeClarityAssessment(BaseModel):
+    """Deterministic assessment of whether a new task prompt needs Socratic clarification first."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: IntakeClarityStatus
+    should_pause_before_mutation: bool = False
+    allow_readonly_recon_limit: int = Field(default=3, ge=0)
+    missing_dimensions: list[str] = Field(default_factory=list)
+    challenge_points: list[str] = Field(default_factory=list)
+    guidance_hint: str = ""
 
 
 class AgentAssignment(BaseModel):
@@ -756,6 +785,8 @@ class RuntimeTaskNode(BaseModel):
     artifact_refs: list[str] = Field(default_factory=list)
     result_summary: str = ""
     error_message: str = ""
+    child_conversation_id: str = ""
+    owned_paths: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

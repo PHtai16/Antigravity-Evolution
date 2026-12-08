@@ -449,6 +449,78 @@ def _significant_tokens(text: str) -> set[str]:
     return tokens
 
 
+_WORKSPACE_PROJECT_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/](?:DoCho|projects|repos|work|workspace|dev|code|src)[\\/]|"
+    r"/(?:home|Users)/[^/\\]+[\\/](?:DoCho|projects|repos|work|workspace|dev|code)[\\/])"
+    r"([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_PLUGIN_REPO_PATH_RE = re.compile(
+    r"\.gemini[\\/]config[\\/]plugins[\\/]([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_REPO_RELATIVE_SUBPATH_RE = re.compile(
+    r"(?:^|[\s\"'`])(?:ui[\\/]src|core[\\/](?:runtime|orchestration|events)|"
+    r"tests[\\/](?:unit|integration|runtime|quality|stage_a|e2e)|api[\\/]routes_)",
+    re.IGNORECASE,
+)
+
+
+def infer_workspace_scope(
+    text: str,
+    workspace_paths: list[str] | None = None,
+) -> str:
+    """Infer whether a lesson/failure belongs to a specific repository (`repo:<slug>`) or global OS scope."""
+    sample = (text or "").strip()
+    if sample:
+        m_plug = _PLUGIN_REPO_PATH_RE.search(sample)
+        if m_plug:
+            return f"repo:{m_plug.group(1).strip().lower()}"
+        m_proj = _WORKSPACE_PROJECT_PATH_RE.search(sample)
+        if m_proj:
+            return f"repo:{m_proj.group(1).strip().lower()}"
+        if workspace_paths:
+            for raw_wp in workspace_paths:
+                if not raw_wp:
+                    continue
+                slug = Path(raw_wp).name.strip().lower()
+                if slug and len(slug) >= 3 and re.search(rf"\b{re.escape(slug)}\b", sample, re.IGNORECASE):
+                    return f"repo:{slug}"
+            if _REPO_RELATIVE_SUBPATH_RE.search(sample):
+                first_slug = Path(workspace_paths[0]).name.strip().lower()
+                if first_slug:
+                    return f"repo:{first_slug}"
+    cur_os = platform.system().strip().lower()
+    return "macos" if cur_os == "darwin" else (cur_os or "windows")
+
+
+def is_workspace_compatible(
+    environment_scope: str,
+    text_hint: str,
+    workspace_paths: list[str] | None = None,
+) -> bool:
+    """Verify that a repo-scoped lesson or failure pattern matches the active workspace."""
+    active_slugs = {
+        Path(p).name.strip().lower()
+        for p in (workspace_paths or [])
+        if p and Path(p).name.strip()
+    }
+    scope = (environment_scope or "").strip().lower()
+    req_repo = scope[5:].strip() if scope.startswith("repo:") else ""
+    if not req_repo:
+        inferred = infer_workspace_scope(text_hint)
+        if inferred.startswith("repo:"):
+            req_repo = inferred[5:].strip()
+
+    if req_repo:
+        return req_repo in active_slugs
+
+    if not active_slugs and _REPO_RELATIVE_SUBPATH_RE.search(text_hint or ""):
+        return False
+
+    return True
+
+
 def compute_environment_fit(tech_context: list[str], runtime_os: str | None = None) -> float:
     """Compute compatibility score [0.0..1.0] between an item's tech_context and active OS.
 

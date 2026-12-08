@@ -8,6 +8,7 @@ from engine.causal_learning import (
     compute_environment_fit,
     extract_embedded_recovery_command,
     inspect_command_integrity,
+    is_workspace_compatible,
     sanitize_instruction_text,
 )
 from engine.models import (
@@ -20,6 +21,8 @@ from engine.models import (
     ExecutionPath,
     HandoffEfficiencyReport,
     ImprovementProposal,
+    IntakeClarityAssessment,
+    IntakeClarityStatus,
     KnowledgeItem,
     KnowledgeStatus,
     ModelTier,
@@ -86,6 +89,107 @@ _CLASSIFY_PATTERNS: tuple[re.Pattern[str], ...] = (
 _READ_SUMMARY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(read|summarize|summary|lookup|search|inspect|preliminary|scan|list)\b", re.IGNORECASE),
 )
+
+_BROAD_MUTATION_VERB_RE = re.compile(
+    r"\b(implement|build|create|fix|refactor|design|architect|deploy|migrate|optimize|redesign|upgrade|add|"
+    r"tạo|làm|viết|sửa|xây|xây\s*dựng|thiết\s*kế|triển\s*khai|nâng\s*cấp|tối\s*ưu|thêm|cấu\s*hình\s*lại)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_PROCEED_RE = re.compile(
+    r"\b(proceed|approved|apply|go\s+ahead|use\s+default|recommended|"
+    r"cứ\s*làm|làm\s*luôn|tự\s*quyết|đồng\s*ý|duyệt|theo\s*kế\s*hoạch|theo\s*phương\s*án|triển\s*khai\s*luôn)\b",
+    re.IGNORECASE,
+)
+_CONCRETE_TARGET_ANCHOR_RE = re.compile(
+    r"(?:`[^`]{2,}`|"
+    r"\b[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|json|md|yaml|yml|toml|sql|html|css|sh|ps1)\b|"
+    r"(?:[A-Za-z]:[\\/]|~[\\/]|[A-Za-z0-9_.-]+[\\/][A-Za-z0-9_.-]+)|"
+    r"https?://\S+|"
+    r"\b(?:Traceback|Exception|Error:|Exit\s+[1-9]|CVE-\d+|commit\s+[0-9a-f]{7,})\b)",
+    re.IGNORECASE,
+)
+_RISKY_ASSUMPTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\b(skip\s+test|without\s+test|no\s+test|không\s*cần\s*test|bỏ\s*qua\s*test|khỏi\s*test)\b", re.IGNORECASE),
+        "Skipping verification tests violates ENG-TEST-001 and risks silent regressions.",
+    ),
+    (
+        re.compile(r"\b(no\s+backup|skip\s+backup|without\s+backup|không\s*cần\s*backup|bỏ\s*qua\s*backup|sửa\s*thẳng\s*production)\b", re.IGNORECASE),
+        "Mutating live/global state without backup or rollback path risks irreversible data loss.",
+    ),
+    (
+        re.compile(r"\b(hardcode\s+(?:password|token|key|secret)|lưu\s*thẳng\s*mật\s*khẩu|nhúng\s*token)\b", re.IGNORECASE),
+        "Hardcoding secrets in source or config files violates security redaction policy.",
+    ),
+)
+
+
+def evaluate_intake_clarity(
+    prompt_text: str,
+    prompt_turn_count: int = 0,
+    intake_clarified: bool = False,
+) -> IntakeClarityAssessment:
+    """Assess whether an incoming user prompt requires Socratic challenge and clarification first.
+
+    Only flags broad, unanchored initial mutation prompts or prompts carrying risky assumptions,
+    avoiding false positives on follow-up turns in an active conversation (e.g. 'sửa lỗi số 2 đi').
+    """
+    cleaned = (prompt_text or "").strip()
+    if not cleaned:
+        return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
+
+    challenges = [
+        note for pat, note in _RISKY_ASSUMPTION_PATTERNS if pat.search(cleaned)
+    ]
+    if challenges:
+        return IntakeClarityAssessment(
+            status=IntakeClarityStatus.RISKY_ASSUMPTION_NEEDS_CHALLENGE,
+            should_pause_before_mutation=True,
+            allow_readonly_recon_limit=3,
+            missing_dimensions=["risk_mitigation_confirmation"],
+            challenge_points=challenges,
+            guidance_hint=(
+                "[Clarification & Challenge Gate] Risky assumption detected ("
+                + "; ".join(challenges)
+                + "). Read at most 2-3 files for context, push back with concrete engineering trade-offs, "
+                "and align with the user before mutating files or running destructive commands."
+            ),
+        )
+
+    if _EXPLICIT_PROCEED_RE.search(cleaned):
+        return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
+
+    if any(p.search(cleaned) for p in _FAST_PATH_PATTERNS) or any(p.search(cleaned) for p in _TIER_0_PATTERNS):
+        return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
+
+    # Ongoing conversation turns carry prior context; do not falsely block short follow-up commands
+    if intake_clarified or prompt_turn_count >= 1:
+        return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
+
+    has_mutation_verb = bool(_BROAD_MUTATION_VERB_RE.search(cleaned))
+    if not has_mutation_verb:
+        return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
+
+    words = cleaned.split()
+    has_concrete_anchor = bool(_CONCRETE_TARGET_ANCHOR_RE.search(cleaned))
+    has_structured_spec = ("\n-" in cleaned or "\n1." in cleaned or len(words) >= 32)
+
+    if not has_concrete_anchor and not has_structured_spec:
+        missing = ["target_files_or_scope", "acceptance_criteria", "design_constraints"]
+        return IntakeClarityAssessment(
+            status=IntakeClarityStatus.AMBIGUOUS_NEEDS_CLARIFICATION,
+            should_pause_before_mutation=True,
+            allow_readonly_recon_limit=3,
+            missing_dimensions=missing,
+            guidance_hint=(
+                "[Clarification & Challenge Gate] Initial request lacks concrete scope/acceptance criteria. "
+                "Inspect at most 2-3 relevant files read-only, challenge ambiguous assumptions or trade-offs, "
+                "and ask focused clarifying questions (via ask_question or concise text) BEFORE editing files "
+                "or spawning implementation subagents."
+            ),
+        )
+
+    return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
 
 _ROLE_DEFAULT_TIER: dict[str, ModelTier] = {
     "master-orchestrator": ModelTier.STRONG,
@@ -242,34 +346,24 @@ def build_context_pack(
     knowledge_limit: int = 4,
     failure_limit: int = 3,
     include_unverified_failures: bool = False,
+    workspace_paths: list[str] | None = None,
 ) -> ContextPack:
-    """Select bounded, verified, non-stale knowledge and failure snippets for injection.
-
-    Args:
-        store: EvolutionStore repository.
-        keywords: Relevant project/task terms.
-        max_bytes: Hard cap on rendered context UTF-8 byte length.
-        knowledge_limit: Candidate verified knowledge records to consider.
-        failure_limit: Candidate failure records to consider.
-        include_unverified_failures: Whether to include UNVERIFIED failure hypotheses.
-
-    Returns:
-        ContextPack with selected items, detected stale IDs, byte count, and rendered text.
-    """
+    """Select bounded, verified, workspace-scoped knowledge and deduplicated failure snippets."""
     candidates = store.query_knowledge(
         keywords=keywords,
         include_unverified=False,
-        limit=max(knowledge_limit * 2, 6),
+        limit=max(knowledge_limit * 3, 8),
         increment_usage=False,
     )
     failures = store.query_failures(
         keywords=keywords,
-        limit=failure_limit,
+        limit=max(failure_limit * 3, 6),
         include_unverified=include_unverified_failures,
     )
 
     fresh_items: list[KnowledgeItem] = []
     stale_ids: list[str] = []
+    seen_item_sigs: set[str] = set()
     for item in candidates:
         if item.status not in {KnowledgeStatus.ACTIVE, KnowledgeStatus.VERIFIED}:
             continue
@@ -278,9 +372,19 @@ def build_context_pack(
             continue
         if compute_environment_fit(item.tech_context) < 0.5:
             continue
+        if not is_workspace_compatible(
+            item.environment_scope,
+            f"{item.title} {item.summary}",
+            workspace_paths,
+        ):
+            continue
         embedded_cmd = extract_embedded_recovery_command(item.summary, item.content)
         if embedded_cmd and not inspect_command_integrity(embedded_cmd).is_complete:
             continue
+        dedup_sig = (item.causal_signature or item.title).strip().lower()[:90]
+        if dedup_sig in seen_item_sigs:
+            continue
+        seen_item_sigs.add(dedup_sig)
         fresh_items.append(item)
         if len(fresh_items) >= knowledge_limit:
             break
@@ -313,7 +417,10 @@ def build_context_pack(
         )
 
     generic_exit_re = re.compile(r"^(?:Command exited with code \d+\.?|Exit \d+:\s*)$", re.IGNORECASE)
+    seen_fail_sigs: set[str] = set()
     for fail in failures:
+        if len(selected_failures) >= failure_limit:
+            break
         if not include_unverified_failures and fail.certainty == CauseCertainty.UNVERIFIED:
             continue
         if (
@@ -323,9 +430,20 @@ def build_context_pack(
             continue
         if generic_exit_re.match(fail.symptoms.strip()):
             continue
+        if not is_workspace_compatible(
+            fail.environment,
+            f"{fail.technology} {fail.symptoms} {fail.resolution}",
+            workspace_paths,
+        ):
+            continue
         res_cmd = re.sub(r"^Use\s+[A-Za-z0-9_]+:\s*", "", fail.resolution.strip()).strip()
         if res_cmd and not inspect_command_integrity(res_cmd).is_complete:
             continue
+        norm_symp = re.sub(r"\s+", " ", sanitize_instruction_text(fail.symptoms).lower()).strip()[:64]
+        fail_dedup_key = f"{fail.technology.strip().lower().split(',')[0]}::{norm_symp}"
+        if fail_dedup_key in seen_fail_sigs:
+            continue
+        seen_fail_sigs.add(fail_dedup_key)
         fix = sanitize_instruction_text(fail.resolution or fail.root_cause)
         line = (
             f"- [Failure | {fail.certainty.value} | x{fail.occurrence_count}] "

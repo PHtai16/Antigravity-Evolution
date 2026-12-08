@@ -87,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig3 = sub.add_parser("migrate-v3", help="Audit or non-destructively migrate pre-v3 knowledge and draft skills")
     p_mig3.add_argument("--apply", action="store_true", help="Apply migration (default is preview dry-run)")
 
+    p_opt31 = sub.add_parser(
+        "optimize-v3-1",
+        help="Generalize multi-repo OS rules, isolate workspace scopes, and deduplicate failure patterns",
+    )
+    p_opt31.add_argument("--apply", action="store_true", help="Apply optimization (default is preview dry-run)")
+
     sub.add_parser("learning-report", help="Show v3.0 Causal Learning effectiveness, false-positive, and reuse metrics")
     sub.add_parser("detect-conflicts", help="Detect and mark contradictory active/verified recovery rules")
     sub.add_parser("skill-audit", help="Audit all skills on disk, check overlaps/broken links, and build <40 consolidation plan")
@@ -277,6 +283,8 @@ def main(argv: list[str] | None = None) -> int:
             out = store.revoke_knowledge(args.item_id, reason=args.reason)
         case "migrate-v3":
             out = store.migrate_legacy_knowledge_v3(dry_run=not args.apply)
+        case "optimize-v3-1":
+            out = store.optimize_knowledge_and_failures_v3_1(dry_run=not args.apply)
         case "learning-report":
             out = store.get_learning_effectiveness_report().model_dump()
         case "detect-conflicts":

@@ -1,10 +1,14 @@
-# Antigravity Evolution (`v3.0.0`)
+# Antigravity Evolution (`v3.1.0`)
 
-Autonomous multi-agent governance, evidence-based causal recovery learning, anti-truncation quarantine, Skill Ecosystem Registry, MCP lifecycle auditing, Side Pane MCP App dashboard, capability-aware model routing, `ENG-TEST-001` test-first governance, and `HUMAN-APPROVAL-001` safety gates for Google Antigravity (`2.0+`).
+Multi-agent governance, intake clarification & Socratic challenge gate, workspace-scoped causal recovery learning, canonical skill routing, hook-enforced subagent lifecycle, `O(1)` incremental transcript analysis, Side Pane MCP App dashboard, `ENG-TEST-001` test-first governance, and `HUMAN-APPROVAL-001` safety gates for Google Antigravity (`2.0+`).
 
 ---
 
-## Key Capabilities (`v3.0.0`)
+## Key Capabilities (`v3.1.0`)
+
+- **Intake Clarification & Socratic Challenge Gate (`v3.1.0`)**: Detects underspecified initial requests or risky architectural assumptions (`skip test`, `no backup`, hardcoded secrets) without falsely blocking follow-up commands in active threads, guiding the agent to inspect at most 2–3 files, push back on weak trade-offs, and resolve ambiguity via `ask_question` before mutating code.
+- **Workspace-Scoped Retrieval, Unicode Tokenization & Rule Generalization (`v3.1.0`)**: Locks repo-specific lessons to `repo:<slug>` so project paths never leak into unrelated or workspaceless sessions, tokenizes Unicode/Vietnamese prompts without slicing diacritics, verifies tool-domain execution before incrementing `helpful_count`, and consolidates multi-repo OS fixes via `cli.py optimize-v3-1`.
+- **Hook-Enforced Subagent Lifecycle & `O(1)` Incremental `Stop` (`v3.1.0`)**: Captures real spawned subagent UUIDs into `runtime_tasks`, enforces concurrent subagent caps (`<= 3`) and shared-workspace `owned_paths` conflict checks in `PreToolUse`, cleans up killed workers on `manage_subagents`, injects `mtime`-cached `[Skill Router]` hints, and reads `transcript.jsonl` incrementally from saved byte offsets at `Stop`.
 
 - **Evidence-Based Causal Learning Engine (`v3.0.0`)**: Eliminates post-hoc sequential false pairing (`step A fails -> unrelated step B succeeds`). Requires same-objective continuity, classified `FailureCategory` relevance (14 categories including `agent_already_running`, `syntax_error`, `invalid_argument`, `missing_dependency`, `path_error`, `resource_exhaustion`), concrete parameter/target delta, and clean outcome verification before creating a `RECOVERY_RULE`.
 - **6-Stage Learning Lifecycle & Multi-Axis Scoring (`v3.0.0`)**: Separates `EXPERIENCE`, `OBSERVATION`, `KNOWLEDGE`, `RECOVERY_RULE`, `SKILL`, and `GLOBAL_RULE` across `COLLECTED -> NORMALIZED -> CANDIDATE -> VALIDATED -> VERIFIED -> ACTIVE` plus guard states `REJECTED`, `STALE`, `CONFLICTED`, `QUARANTINED`, and `REVOKED`. Replaces hardcoded confidence constants with dynamic `pattern_confidence`, `verification_score`, and `environment_fit`.
@@ -20,12 +24,12 @@ Autonomous multi-agent governance, evidence-based causal recovery learning, anti
 
 ```text
 antigravity-evolution/
-├── plugin.json              # Antigravity plugin manifest (v3.0.0)
+├── plugin.json              # Antigravity plugin manifest (v3.1.0)
 ├── hooks.json               # Lifecycle hooks (SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop)
 ├── mcp_config.json          # Native Side Pane MCP App server registration
 ├── pyproject.toml           # Python 3.10+ dependencies & pytest configuration
 ├── rules/
-│   └── AGENTS.md            # Concise Global Operating Charter (v3.0)
+│   └── AGENTS.md            # Concise Global Operating Charter (v3.1)
 ├── docs/
 │   └── governance/          # On-demand complexity, learning, security & Git delivery policies
 │       ├── ENGINEERING_COMPLEXITY_LEVELS.md

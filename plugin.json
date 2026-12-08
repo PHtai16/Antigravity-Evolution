@@ -1,8 +1,8 @@
 {
   "name": "antigravity-evolution",
   "displayName": "Antigravity Evolution",
-  "version": "3.0.0",
-  "description": "Autonomous multi-agent governance v3.0: evidence-based causal learning, anti-truncation quarantine, skill ecosystem registry, Side Pane MCP App dashboard, ENG-TEST-001, and HUMAN-APPROVAL-001.",
+  "version": "3.1.0",
+  "description": "Multi-agent governance v3.1: intake clarification & challenge gate, workspace-scoped causal learning, canonical skill router, hook subagent lifecycle, O(1) incremental Stop, and Side Pane MCP App dashboard.",
   "author": "PHtai16",
   "homepage": "https://github.com/PHtai16/Antigravity-Evolution",
   "repository": "https://github.com/PHtai16/Antigravity-Evolution",

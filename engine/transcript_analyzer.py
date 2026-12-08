@@ -11,6 +11,7 @@ import uuid
 
 from engine.causal_learning import (
     evaluate_causal_link,
+    infer_workspace_scope,
     sanitize_instruction_text,
 )
 from engine.models import (
@@ -217,17 +218,106 @@ def parse_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
     return steps
 
 
+def parse_transcript_steps_incremental(
+    transcript_path: Path,
+    last_line: int = 0,
+    last_byte_offset: int = 0,
+    overlap_lines: int = 14,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Read only the active tail window of a JSONL transcript in O(1) via saved byte offset.
+
+    Preserves an `overlap_lines` lookback window so cross-step `failure -> recovery` pairs
+    spanning the turn boundary are never split, while falling back to offset 0 if the file
+    was truncated or rotated.
+
+    Returns:
+        Tuple of (parsed_window_steps, next_rewind_line, next_rewind_byte_offset).
+    """
+    if not transcript_path.exists():
+        return ([], 0, 0)
+    try:
+        file_size = transcript_path.stat().st_size
+    except OSError:
+        return ([], 0, 0)
+
+    start_offset = last_byte_offset if 0 < last_byte_offset <= file_size else 0
+    base_line = last_line if start_offset > 0 else 0
+
+    records: list[tuple[int, int, dict[str, Any]]] = []
+    try:
+        with transcript_path.open("rb") as handle:
+            if start_offset > 0:
+                handle.seek(start_offset)
+            cur_line = base_line
+            while True:
+                line_offset = handle.tell()
+                raw_bytes = handle.readline()
+                if not raw_bytes:
+                    break
+                cur_line += 1
+                stripped = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    records.append((cur_line, line_offset, parsed))
+    except OSError as exc:
+        logger.warning("Could not incrementally read transcript %s: %s", transcript_path, exc)
+        return ([], 0, 0)
+
+    if not records:
+        return ([], base_line, start_offset)
+
+    rewind_idx = max(0, len(records) - max(1, overlap_lines))
+    rewind_line = records[rewind_idx][0] - 1
+    rewind_offset = records[rewind_idx][1]
+    return ([rec[2] for rec in records], max(0, rewind_line), max(0, rewind_offset))
+
+
+_FAST_STEP_IDX_RE = re.compile(r'"step_index"\s*:\s*(\d+)')
+
+
 def _load_full_steps(
     transcript_path: Path | None,
+    target_step_indices: set[int] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
-    """Load sibling transcript_full.jsonl indexed by step_index and list position."""
+    """Load sibling transcript_full.jsonl selectively without decoding unrelated giant lines."""
     if transcript_path is None or transcript_path.name == "transcript_full.jsonl":
         return ({}, [])
     full_path = transcript_path.with_name("transcript_full.jsonl")
     if not full_path.exists():
         return ({}, [])
+
+    if target_step_indices is not None:
+        if not target_step_indices:
+            return ({}, [])
+        by_idx: dict[int, dict[str, Any]] = {}
+        try:
+            with full_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                for raw_line in handle:
+                    m_idx = _FAST_STEP_IDX_RE.search(raw_line)
+                    if m_idx is None:
+                        continue
+                    s_idx = int(m_idx.group(1))
+                    if s_idx not in target_step_indices:
+                        continue
+                    try:
+                        parsed = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        by_idx[s_idx] = parsed
+                        if len(by_idx) >= len(target_step_indices):
+                            break
+        except OSError:
+            return ({}, [])
+        return (by_idx, [])
+
     full_list = parse_transcript_steps(full_path)
-    by_idx: dict[int, dict[str, Any]] = {}
+    by_idx = {}
     for step in full_list:
         raw_idx = step.get("step_index")
         if isinstance(raw_idx, int):
@@ -450,7 +540,11 @@ def extract_causal_recoveries(
     if not has_potential_err:
         return []
 
-    full_by_idx, full_list = _load_full_steps(transcript_path)
+    step_indices = {int(s["step_index"]) for s in steps if isinstance(s.get("step_index"), int)}
+    full_by_idx, full_list = _load_full_steps(
+        transcript_path,
+        target_step_indices=step_indices if len(step_indices) == len(steps) else None,
+    )
     timeline = _build_execution_timeline(steps, full_by_idx=full_by_idx, full_list=full_list)
     lessons: list[CausalRecoveryLesson] = []
     seen_ids: set[str] = set()
@@ -591,7 +685,15 @@ def _inspect_steps(
         or _NONZERO_EXIT_RE.search(str(s.get("content", ""))) is not None
         for s in steps
     )
-    full_by_idx, full_list = _load_full_steps(transcript_path) if needs_full else ({}, [])
+    step_indices = {int(s["step_index"]) for s in steps if isinstance(s.get("step_index"), int)}
+    full_by_idx, full_list = (
+        _load_full_steps(
+            transcript_path,
+            target_step_indices=step_indices if len(step_indices) == len(steps) else None,
+        )
+        if needs_full
+        else ({}, [])
+    )
 
     for idx, step in enumerate(steps):
         if str(step.get("type", "")).upper() == "PLANNER_RESPONSE" or (
@@ -806,10 +908,26 @@ def _persist_causal_lessons(
         clean_failed = sanitize_instruction_text(lesson.failed_action)
         clean_symptom = sanitize_instruction_text(lesson.error_symptom)
         clean_recovery = sanitize_instruction_text(lesson.recovery_action)
+        ws_hint = (
+            [lesson.workspace_tag]
+            if lesson.workspace_tag
+            and lesson.workspace_tag.lower() not in {environment_info.lower(), "global", "unknown"}
+            else None
+        )
+        lesson_scope = infer_workspace_scope(
+            f"{clean_failed} {clean_recovery}",
+            workspace_paths=ws_hint,
+        )
+        if (
+            not lesson_scope.startswith("repo:")
+            and ws_hint
+            and lesson.failure_category in {"path_error", "test_failure", "configuration_mismatch"}
+        ):
+            lesson_scope = f"repo:{lesson.workspace_tag.strip().lower()}"
 
         fail = FailurePattern(
             failure_id=f"fail-{lesson.lesson_id[-8:]}",
-            environment=environment_info,
+            environment=lesson_scope,
             technology=f"{lesson.tool_name},{lesson.workspace_tag}",
             symptoms=clean_symptom,
             root_cause=f"[{lesson.failure_category}] Failed {lesson.tool_name}: {clean_failed[:160]}",
@@ -875,7 +993,7 @@ def _persist_causal_lessons(
             confidence=lesson.pattern_confidence,
             verification_score=final_verif,
             environment_fit=lesson.environment_fit,
-            environment_scope=environment_info,
+            environment_scope=lesson_scope,
             certainty=certainty,
             verification_evidence=(
                 f"Evidence-verified causal recovery ({lesson.evidence_summary})"
@@ -904,21 +1022,10 @@ def analyze_and_record(
     objective: str = "",
     environment_info: str = "windows",
     agent_name: str = "",
+    preloaded_steps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Selectively analyze a session transcript and persist idempotent metrics and learning.
-
-    Args:
-        store: Target EvolutionStore instance.
-        transcript_path: Path to transcript.jsonl.
-        conversation_id: Conversation identifier.
-        objective: Optional task objective text.
-        environment_info: Runtime environment descriptor.
-        agent_name: Optional explicit agent role override.
-
-    Returns:
-        Summary dictionary describing recorded artifacts and measured metrics.
-    """
-    steps = parse_transcript_steps(transcript_path)
+    """Selectively analyze a session transcript and persist idempotent metrics and learning."""
+    steps = preloaded_steps if preloaded_steps is not None else parse_transcript_steps(transcript_path)
     if not steps:
         return {"recorded": False, "reason": "empty_or_missing_transcript"}
 

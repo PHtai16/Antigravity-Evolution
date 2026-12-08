@@ -27,36 +27,71 @@ def _inject_verified_context_for_query(
     store: Any,
     query_text: str,
 ) -> dict[str, Any]:
-    """Build bounded VERIFIED context and multi-agent routing hint for a prompt query."""
+    """Build Clarification Gate, Canonical Skill hint, workspace-scoped context, and route plan."""
+    from engine.governor import reconcile_running_subagent_tasks
     from engine.models import ExecutionPath
-    from engine.routing import build_context_pack, plan_adaptive_execution
+    from engine.routing import (
+        build_context_pack,
+        evaluate_intake_clarity,
+        plan_adaptive_execution,
+    )
+    from engine.skill_registry import resolve_canonical_skill_hint
 
+    raw_user_text = (hook_input.lastUserInput or query_text).strip()
+    state = None
+    if hook_input.conversationId:
+        reconcile_running_subagent_tasks(
+            store=store,
+            conversation_id=hook_input.conversationId,
+            transcript_path=hook_input.transcriptPath,
+        )
+        state = store.get_session_state(hook_input.conversationId)
+
+    clarity = evaluate_intake_clarity(
+        prompt_text=raw_user_text,
+        prompt_turn_count=state.prompt_turn_count if state is not None else 0,
+        intake_clarified=state.intake_clarified if state is not None else False,
+    )
     plan = plan_adaptive_execution(
-        hook_input.lastUserInput or query_text,
+        raw_user_text,
         store=store,
         workspace_files=hook_input.workspacePaths,
     )
-    if hook_input.conversationId:
-        state = store.get_session_state(hook_input.conversationId)
+
+    if state is not None:
         state.execution_path = plan.execution_path.value
         state.active_team_blueprint_id = plan.reuse_blueprint_id or ""
+        if state.prompt_turn_count >= 1 and not clarity.should_pause_before_mutation:
+            state.intake_clarified = True
+        state.prompt_turn_count += 1
         store.save_session_state(state)
 
-    if plan.execution_path == ExecutionPath.FAST_PATH:
+    if plan.execution_path == ExecutionPath.FAST_PATH and not clarity.should_pause_before_mutation:
         return {}
 
-    pack = build_context_pack(
-        store=store,
-        keywords=query_text,
-        max_bytes=1600,
-        knowledge_limit=3,
-        failure_limit=2,
-        include_unverified_failures=False,
-    )
-
     msg_parts: list[str] = []
-    if pack.rendered_text:
-        msg_parts.append(pack.rendered_text)
+    if clarity.should_pause_before_mutation and clarity.guidance_hint:
+        msg_parts.append(clarity.guidance_hint)
+
+    pack = None
+    if plan.execution_path != ExecutionPath.FAST_PATH:
+        pack = build_context_pack(
+            store=store,
+            keywords=query_text,
+            max_bytes=1350,
+            knowledge_limit=3,
+            failure_limit=2,
+            include_unverified_failures=False,
+            workspace_paths=hook_input.workspacePaths,
+        )
+        if pack.rendered_text:
+            msg_parts.append(pack.rendered_text)
+
+        skill_hint = resolve_canonical_skill_hint(raw_user_text, cache_dir=store.root_dir)
+        if skill_hint:
+            cur_bytes = len("\n".join(msg_parts).encode("utf-8"))
+            if cur_bytes + len(skill_hint.encode("utf-8")) + 1 <= 1650:
+                msg_parts.append(skill_hint)
 
     if plan.execution_path == ExecutionPath.MULTI_AGENT and plan.recommended_agents:
         roles = ", ".join(
@@ -64,24 +99,25 @@ def _inject_verified_context_for_query(
         )
         bp_note = f" blueprint={plan.reuse_blueprint_id}" if plan.reuse_blueprint_id else ""
         route_hint = (
-            f"[Evolution 2.0 Router] path=multi_agent pattern={plan.coordination_pattern.value}"
+            f"[Evolution 3.1 Router] path=multi_agent pattern={plan.coordination_pattern.value}"
             f"{bp_note} roles=[{roles}]"
         )
         current_bytes = len("\n".join(msg_parts).encode("utf-8"))
-        if current_bytes + len(route_hint.encode("utf-8")) + 1 <= 1600:
+        if current_bytes + len(route_hint.encode("utf-8")) + 1 <= 1650:
             msg_parts.append(route_hint)
 
     if not msg_parts:
         return {}
 
-    reused_ids = [item["item_id"] for item in pack.items]
+    reused_ids = [item["item_id"] for item in pack.items] if pack is not None else []
     if reused_ids:
         store.increment_knowledge_usage(reused_ids)
         if hook_input.conversationId:
-            state = store.get_session_state(hook_input.conversationId)
-            merged = sorted(set(state.knowledge_reused_ids + reused_ids))
-            state.knowledge_reused_ids = merged
-            store.save_session_state(state)
+            latest_state = store.get_session_state(hook_input.conversationId)
+            latest_state.knowledge_reused_ids = sorted(
+                set(latest_state.knowledge_reused_ids + reused_ids)
+            )
+            store.save_session_state(latest_state)
 
     return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(msg_parts)}}]}
 
@@ -215,18 +251,43 @@ def handle_post_tool_use(hook_input: Any, store: Any) -> dict[str, Any]:
     return {}
 
 
+def _filter_attributed_lesson_ids(
+    store: Any,
+    reused_ids: list[str],
+    tools_used: list[str],
+) -> list[str]:
+    """Return only injected lesson IDs whose tool/technology domain was actually exercised in this turn."""
+    if not reused_ids or not tools_used:
+        return []
+    used_low = {t.strip().lower() for t in tools_used if t and t.strip()}
+    if not used_low:
+        return []
+    known_tools = {"run_command", "read_file", "write_file", "edit_file", "invoke_subagent", "call_mcp_tool"}
+    attributed: list[str] = []
+    for item_id in reused_ids:
+        item = store.get_knowledge(item_id)
+        if item is None:
+            continue
+        item_tags = {t.strip().lower() for t in [*item.tech_context, *item.tags] if t}
+        item_tools = item_tags & known_tools
+        if item_tools:
+            if item_tools & used_low:
+                attributed.append(item_id)
+        elif used_low & known_tools:
+            attributed.append(item_id)
+    return attributed
+
+
 def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
-    """Queue local stop event, run zero-AI batch learning, and guard untested code edits.
-
-    Args:
-        hook_input: Parsed Stop stdin payload.
-        store: EvolutionStore instance.
-
-    Returns:
-        Hook response dict ({} to allow stop, or {'decision': 'continue', 'reason': ...}).
-    """
+    """Run O(1) incremental transcript analysis, verified outcome attribution, and ENG-TEST-001 guard."""
+    from engine.governor import reconcile_running_subagent_tasks
     from engine.models import ExecutionPath
-    from engine.transcript_analyzer import _inspect_steps, batch_learn, parse_transcript_steps
+    from engine.skill_factory import auto_crystallize_skill_drafts
+    from engine.transcript_analyzer import (
+        _inspect_steps,
+        analyze_and_record,
+        parse_transcript_steps_incremental,
+    )
 
     if hook_input.terminationReason and hook_input.terminationReason != "NO_TOOL_CALL":
         return {}
@@ -235,20 +296,43 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
     if transcript_path is None or not transcript_path.exists():
         return {}
 
-    steps = parse_transcript_steps(transcript_path)
+    cid = hook_input.conversationId or "unknown"
+    state = store.get_session_state(hook_input.conversationId) if hook_input.conversationId else None
+    if hook_input.conversationId:
+        reconcile_running_subagent_tasks(
+            store=store,
+            conversation_id=hook_input.conversationId,
+            transcript_path=str(transcript_path),
+        )
+
+    steps, next_line, next_offset = parse_transcript_steps_incremental(
+        transcript_path,
+        last_line=state.last_transcript_line if state is not None else 0,
+        last_byte_offset=state.last_transcript_byte_offset if state is not None else 0,
+    )
     if not steps:
         return {}
 
-    info = _inspect_steps(steps)
-    cid = hook_input.conversationId or "unknown"
-    if hook_input.conversationId:
-        state = store.get_session_state(hook_input.conversationId)
+    info = _inspect_steps(steps, transcript_path=transcript_path)
+    if state is not None:
+        state.last_transcript_line = next_line
+        state.last_transcript_byte_offset = next_offset
         if state.knowledge_reused_ids:
-            final_err = str(steps[-1].get("status", "")).upper() == "ERROR"
-            if info["error_count"] == 0 and not final_err:
-                store.record_lesson_outcomes(state.knowledge_reused_ids, succeeded=True)
-            elif final_err or state.consecutive_errors >= 2:
-                store.record_lesson_outcomes(state.knowledge_reused_ids, succeeded=False)
+            attributed_ids = _filter_attributed_lesson_ids(
+                store=store,
+                reused_ids=state.knowledge_reused_ids,
+                tools_used=info["tools_used"],
+            )
+            if attributed_ids:
+                final_err = str(steps[-1].get("status", "")).upper() == "ERROR"
+                if info["error_count"] == 0 and not final_err:
+                    store.record_lesson_outcomes(attributed_ids, succeeded=True)
+                elif final_err or state.consecutive_errors >= 2:
+                    store.record_lesson_outcomes(attributed_ids, succeeded=False)
+            # Clear consumed turn injections so conversational follow-ups never double-count
+            state.knowledge_reused_ids = []
+        store.save_session_state(state)
+
         if (
             state.execution_path == ExecutionPath.FAST_PATH.value
             and not info["errors"]
@@ -257,15 +341,17 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
         ):
             return {}
 
-    store.enqueue_learning_event(
+    analyze_and_record(
+        store=store,
+        transcript_path=transcript_path,
         conversation_id=cid,
-        event_type="session_stop",
-        payload={
-            "transcript_path": str(transcript_path),
-            "objective": hook_input.lastUserInput[:200],
-        },
+        objective=hook_input.lastUserInput[:200],
+        preloaded_steps=steps,
     )
-    batch_learn(store=store, min_events=1, force=True)
+    unprocessed = store.list_unprocessed_events(limit=50)
+    if unprocessed:
+        store.mark_events_processed([ev.event_id for ev in unprocessed if ev.conversation_id == cid])
+    auto_crystallize_skill_drafts(store)
 
     if (
         not hook_input.continuationActive

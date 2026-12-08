@@ -1,7 +1,7 @@
 [project]
 name = "antigravity-evolution"
-version = "3.0.0"
-description = "Autonomous multi-agent governance v3.0, evidence-based causal learning, skill ecosystem registry, test-first governance, and human approval gates for Antigravity."
+version = "3.1.0"
+description = "Multi-agent governance v3.1: intake clarification gate, workspace-scoped causal learning, canonical skill router, subagent hook lifecycle, and O(1) incremental Stop."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
