@@ -9,8 +9,13 @@ import re
 from typing import Any
 import uuid
 
+from engine.causal_learning import (
+    evaluate_causal_link,
+    sanitize_instruction_text,
+)
 from engine.models import (
     AgentMetricRecord,
+    ArtifactKind,
     BatchLearningReport,
     BudgetConfig,
     CausalRecoveryLesson,
@@ -333,8 +338,8 @@ def _clean_objective_text(raw_text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()[:180]
 
 
-def _summarize_tool_action(tool_call: dict[str, Any]) -> str:
-    """Produce a redacted, single-line representation of a tool call's target or command."""
+def _extract_full_tool_action(tool_call: dict[str, Any]) -> str:
+    """Extract the full untruncated, redacted command or target of a tool call."""
     name = str(tool_call.get("name", "")).strip()
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     match name:
@@ -347,8 +352,14 @@ def _summarize_tool_action(tool_call: dict[str, Any]) -> str:
                 k: (_unwrap_json_string(v) if isinstance(v, str) else v)
                 for k, v in args.items()
             }
-            raw = f"{name}({json.dumps(clean_args, sort_keys=True, ensure_ascii=False)[:140]})"
-    compact = re.sub(r"\s+", " ", raw).strip()
+            raw = f"{name}({json.dumps(clean_args, sort_keys=True, ensure_ascii=False)})"
+    return redact_text(raw.strip())
+
+
+def _summarize_tool_action(tool_call: dict[str, Any]) -> str:
+    """Produce a redacted single-line preview of a tool call for compact log summaries."""
+    full_raw = _extract_full_tool_action(tool_call)
+    compact = re.sub(r"\s+", " ", full_raw).strip()
     return redact_text(compact[:200])
 
 
@@ -369,13 +380,22 @@ def _infer_workspace_tag(blobs: list[str], fallback: str = "windows") -> str:
 
 def _build_execution_timeline(
     steps: list[dict[str, Any]],
-) -> list[tuple[int, dict[str, Any], dict[str, Any]]]:
-    """Pair tool_calls entries with their corresponding execution result steps."""
-    timeline: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    full_by_idx: dict[int, dict[str, Any]] | None = None,
+    full_list: list[dict[str, Any]] | None = None,
+) -> list[tuple[int, int, dict[str, Any], dict[str, Any]]]:
+    """Pair resolved full tool_calls entries with their corresponding execution result steps."""
+    resolved_by_idx = full_by_idx or {}
+    resolved_list = full_list or []
+    timeline: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
     pending: list[tuple[int, dict[str, Any]]] = []
     ok_stub: dict[str, Any] = {"status": "DONE", "content": ""}
 
-    for pos, step in enumerate(steps):
+    for pos, raw_step in enumerate(steps):
+        step = (
+            _resolve_full_step(raw_step, resolved_by_idx, resolved_list, pos)
+            if (resolved_by_idx or resolved_list)
+            else raw_step
+        )
         raw_tcs = step.get("tool_calls")
         valid_tcs = (
             [tc for tc in raw_tcs if isinstance(tc, dict) and tc.get("name")]
@@ -384,24 +404,24 @@ def _build_execution_timeline(
         )
         if valid_tcs:
             for p_pos, p_tc in pending:
-                timeline.append((p_pos, p_tc, ok_stub))
+                timeline.append((p_pos, p_pos, p_tc, ok_stub))
             pending.clear()
             is_inline_err = (
                 str(step.get("status", "")).upper() == "ERROR"
                 or _NONZERO_EXIT_RE.search(str(step.get("content", ""))) is not None
             )
             if is_inline_err:
-                timeline.append((pos, valid_tcs[0], step))
+                timeline.append((pos, pos, valid_tcs[0], step))
                 for extra_tc in valid_tcs[1:]:
-                    timeline.append((pos, extra_tc, ok_stub))
+                    timeline.append((pos, pos, extra_tc, ok_stub))
             else:
                 pending.extend((pos, tc) for tc in valid_tcs)
         elif pending and str(step.get("type", "")).upper() not in {"USER_INPUT", "SYSTEM_MESSAGE"}:
-            _, matched_tc = pending.pop(0)
-            timeline.append((pos, matched_tc, step))
+            call_pos, matched_tc = pending.pop(0)
+            timeline.append((call_pos, pos, matched_tc, step))
 
     for p_pos, p_tc in pending:
-        timeline.append((p_pos, p_tc, ok_stub))
+        timeline.append((p_pos, p_pos, p_tc, ok_stub))
     return timeline
 
 
@@ -410,7 +430,7 @@ def extract_causal_recoveries(
     transcript_path: Path | None = None,
     tests_executed: bool = False,
 ) -> list[CausalRecoveryLesson]:
-    """Extract verified cause-and-fix pairs from failed tool calls and succeeding recoveries.
+    """Extract evidence-verified cause-and-fix pairs without post-hoc false pairing or truncation.
 
     Args:
         steps: Parsed compact or full transcript step dictionaries.
@@ -431,16 +451,16 @@ def extract_causal_recoveries(
         return []
 
     full_by_idx, full_list = _load_full_steps(transcript_path)
-    timeline = _build_execution_timeline(steps)
+    timeline = _build_execution_timeline(steps, full_by_idx=full_by_idx, full_list=full_list)
     lessons: list[CausalRecoveryLesson] = []
     seen_ids: set[str] = set()
 
-    for idx, (res_pos, tc, res_step) in enumerate(timeline):
+    for idx, (call_pos, res_pos, tc, res_step) in enumerate(timeline):
         symptom = _extract_step_error_detail(res_step, full_by_idx, full_list, res_pos)
         if symptom is None:
             continue
         tool_name = str(tc.get("name", "")).strip()
-        failed_action = _summarize_tool_action(tc)
+        failed_action = _extract_full_tool_action(tc)
         if not tool_name or not failed_action:
             continue
         if (
@@ -457,25 +477,40 @@ def extract_causal_recoveries(
         ):
             continue
 
-        for next_pos, next_tc, next_res in timeline[idx + 1 : idx + 10]:
-            if str(next_tc.get("name", "")).strip() != tool_name:
-                continue
+        for offset, (next_call_pos, next_res_pos, next_tc, next_res) in enumerate(
+            timeline[idx + 1 : idx + 6],
+            start=1,
+        ):
+            next_tool = str(next_tc.get("name", "")).strip()
             if str(next_res.get("status", "")).upper() == "ERROR":
                 continue
-            if _extract_step_error_detail(next_res, full_by_idx, full_list, next_pos) is not None:
+            if _extract_step_error_detail(next_res, full_by_idx, full_list, next_res_pos) is not None:
                 continue
-            recovery_action = _summarize_tool_action(next_tc)
+            recovery_action = _extract_full_tool_action(next_tc)
             if not recovery_action or recovery_action == failed_action:
                 continue
-            if tool_name == "read_file" and (
-                Path(failed_action).name.lower() != Path(recovery_action).name.lower()
-            ):
-                continue
             if (
-                tool_name == "run_command"
+                next_tool == "run_command"
                 and _TEST_COMMAND_RE.search(recovery_action)
                 and not _TEST_COMMAND_RE.search(failed_action)
             ):
+                continue
+
+            intervening_user = any(
+                str(s.get("type", "")).upper() == "USER_INPUT"
+                for s in steps[res_pos + 1 : next_call_pos]
+            )
+            assessment = evaluate_causal_link(
+                tool_name=tool_name,
+                failed_action=failed_action,
+                error_symptom=symptom,
+                recovery_tool_name=next_tool,
+                recovery_action=recovery_action,
+                step_distance=offset,
+                intervening_user_input=intervening_user,
+                tests_executed=tests_executed,
+            )
+            if not assessment.is_causal:
                 continue
 
             norm_action = normalize_causal_pattern(failed_action)[:120]
@@ -495,6 +530,14 @@ def extract_causal_recoveries(
                     error_symptom=symptom,
                     recovery_action=recovery_action,
                     verified_by_tests=tests_executed,
+                    failure_category=assessment.failure_category.value,
+                    artifact_kind=assessment.artifact_kind,
+                    target_status=assessment.target_status,
+                    pattern_confidence=assessment.pattern_confidence,
+                    verification_score=assessment.verification_score,
+                    environment_fit=assessment.environment_fit,
+                    causal_signature=sig,
+                    evidence_summary="; ".join(assessment.evidence_reasons),
                 )
             )
             break
@@ -753,69 +796,102 @@ def _persist_causal_lessons(
     cid: str,
     environment_info: str,
 ) -> list[str]:
-    """Persist causal recovery lessons as actionable FailurePatterns and VERIFIED KnowledgeItems."""
+    """Persist evidence-backed causal recovery lessons with intact commands and dynamic scores."""
     saved_ids: list[str] = []
     now_iso = utc_now_iso()
     for lesson in lessons:
         certainty = (
             CauseCertainty.CONFIRMED if lesson.verified_by_tests else CauseCertainty.PROBABLE
         )
+        clean_failed = sanitize_instruction_text(lesson.failed_action)
+        clean_symptom = sanitize_instruction_text(lesson.error_symptom)
+        clean_recovery = sanitize_instruction_text(lesson.recovery_action)
+
         fail = FailurePattern(
             failure_id=f"fail-{lesson.lesson_id[-8:]}",
             environment=environment_info,
             technology=f"{lesson.tool_name},{lesson.workspace_tag}",
-            symptoms=lesson.error_symptom,
-            root_cause=f"Failed {lesson.tool_name} invocation: {lesson.failed_action[:140]}",
+            symptoms=clean_symptom,
+            root_cause=f"[{lesson.failure_category}] Failed {lesson.tool_name}: {clean_failed[:160]}",
             certainty=certainty,
-            failed_approaches=[lesson.failed_action],
-            resolution=f"Use {lesson.tool_name}: {lesson.recovery_action}",
+            failed_approaches=[clean_failed],
+            resolution=f"Use {lesson.tool_name}: {clean_recovery}",
             verification_method=(
                 "Succeeded in-session and automated tests passed"
                 if lesson.verified_by_tests
-                else "Succeeded immediately in-session"
+                else f"Evidence-verified causal delta ({lesson.evidence_summary})"
             ),
             applicability_conditions=f"Workspace/context: {lesson.workspace_tag}",
+            related_items=[lesson.lesson_id],
         )
         saved_fail = store.save_failure_pattern(fail)
         saved_ids.append(saved_fail.failure_id)
 
-        title = redact_text(
-            f"Verified fix ({lesson.tool_name} / {lesson.workspace_tag}): {lesson.error_symptom[:110]}"
+        failed_brief = re.sub(r"\s+", " ", clean_failed).strip()[:96]
+        symptom_brief = re.sub(r"\s+", " ", clean_symptom).strip()[:100]
+        title = sanitize_instruction_text(
+            f"Verified fix ({lesson.tool_name} / {lesson.workspace_tag}): {symptom_brief}"
         )[:195]
-        summary = redact_text(
-            f"When `{lesson.failed_action[:80]}` fails with `{lesson.error_symptom[:90]}`, "
-            f"use `{lesson.recovery_action[:110]}`."
+        # NEVER slice clean_recovery inside `use `...`.` — preserve 100% command integrity
+        summary = sanitize_instruction_text(
+            f"When `{failed_brief}` fails with `{symptom_brief}`, use `{clean_recovery}`."
         )
-        content = redact_text(
+        content = sanitize_instruction_text(
             f"Environment: {environment_info}\n"
+            f"Failure Category: {lesson.failure_category}\n"
             f"Context: {objective[:160]}\n"
-            f"Failed ({lesson.tool_name}): {lesson.failed_action}\n"
-            f"Observed Error: {lesson.error_symptom}\n"
-            f"Verified Recovery: {lesson.recovery_action}"
+            f"Failed ({lesson.tool_name}): {clean_failed}\n"
+            f"Observed Error: {clean_symptom}\n"
+            f"Causal Evidence: {lesson.evidence_summary}\n"
+            f"Verified Recovery: {clean_recovery}"
         )
+        existing = store.get_knowledge(lesson.lesson_id)
+        final_status = lesson.target_status
+        final_verif = lesson.verification_score
+        # Independent second-session corroboration promotes VERIFIED -> ACTIVE automatically
+        if (
+            existing is not None
+            and existing.source_session_id
+            and existing.source_session_id != cid
+            and existing.status == KnowledgeStatus.VERIFIED
+            and final_status == KnowledgeStatus.VERIFIED
+        ):
+            final_status = KnowledgeStatus.ACTIVE
+            final_verif = min(0.98, round(final_verif + 0.12, 4))
+
         item = KnowledgeItem(
             item_id=lesson.lesson_id,
             title=title,
             category=KnowledgeCategory.TECHNICAL,
-            status=KnowledgeStatus.VERIFIED,
+            artifact_kind=lesson.artifact_kind,
+            failure_category=lesson.failure_category,
+            causal_signature=lesson.causal_signature,
+            source_session_id=cid,
+            status=final_status,
             summary=summary,
             content=content,
             tech_context=sorted({environment_info, lesson.workspace_tag, lesson.tool_name}),
-            tags=sorted({lesson.workspace_tag, lesson.tool_name, "causal_recovery", environment_info}),
-            confidence=0.92 if lesson.verified_by_tests else 0.85,
+            tags=sorted({lesson.workspace_tag, lesson.tool_name, "causal_recovery", environment_info, lesson.failure_category}),
+            confidence=lesson.pattern_confidence,
+            verification_score=final_verif,
+            environment_fit=lesson.environment_fit,
+            environment_scope=environment_info,
             certainty=certainty,
             verification_evidence=(
-                f"Observed causal recovery in session {cid}"
+                f"Evidence-verified causal recovery ({lesson.evidence_summary})"
                 + (" with automated tests passing" if lesson.verified_by_tests else "")
             ),
             last_verified_at=now_iso,
         )
-        existing = store.get_knowledge(lesson.lesson_id)
-        if existing is None or existing.content_hash != compute_content_hash(item.title, item.content):
+        if (
+            existing is None
+            or existing.content_hash != compute_content_hash(item.title, item.content)
+            or existing.status != item.status
+        ):
             store.upsert_knowledge(
                 item,
-                change_description="Captured VERIFIED causal error-recovery lesson",
-                reason="Observed in-session tool recovery with clean final execution state",
+                change_description=f"Captured {item.status.value} causal recovery rule",
+                reason=lesson.evidence_summary or "Evidence-verified causal recovery",
             )
             saved_ids.append(lesson.lesson_id)
     return saved_ids
@@ -933,14 +1009,12 @@ def analyze_and_record(
             failure_id=fail_id,
             environment=environment_info,
             technology=",".join(info["tools_used"][:4]) or "unknown",
-            symptoms=info["errors"][0],
-            root_cause="Observed tool failure during execution; verify before promoting.",
-            certainty=(
-                CauseCertainty.PROBABLE if recoveries else CauseCertainty.UNVERIFIED
-            ),
-            failed_approaches=[info["errors"][0]],
-            resolution=recoveries[0] if recoveries else "",
-            applicability_conditions=f"Conversation {cid}",
+            symptoms=sanitize_instruction_text(info["errors"][0]),
+            root_cause="Observed tool failure without proven causal recovery; unverified observation.",
+            certainty=CauseCertainty.UNVERIFIED,
+            failed_approaches=[sanitize_instruction_text(info["errors"][0])],
+            resolution="",
+            applicability_conditions="Observed session anomaly",
         )
         saved_fail = store.save_failure_pattern(pattern)
         recorded_items.append(saved_fail.failure_id)
@@ -1073,6 +1147,8 @@ def analyze_and_record(
             item_id=k_id,
             title=f"Workflow lesson: {exp.objective[:80]}",
             category=KnowledgeCategory.WORKFLOW,
+            artifact_kind=ArtifactKind.OBSERVATION,
+            source_session_id=cid,
             status=KnowledgeStatus.UNDER_REVIEW,
             summary=(
                 f"Completed {exp.category} task with automated tests passing"

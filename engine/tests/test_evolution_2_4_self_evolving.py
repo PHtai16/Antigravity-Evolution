@@ -307,8 +307,8 @@ def test_schema_v5_fts5_bm25_ranks_rare_error_tokens_and_retires_ineffective(
     store_v24: EvolutionStore,
 ) -> None:
     """Verify Schema v5 FTS5 BM25 ranking and automatic demotion of ineffective lessons."""
-    assert CURRENT_SCHEMA_VERSION == 5
-    assert store_v24.get_schema_version() == 5
+    assert CURRENT_SCHEMA_VERSION >= 5
+    assert store_v24.get_schema_version() == CURRENT_SCHEMA_VERSION
 
     for idx in (1, 2):
         store_v24.upsert_knowledge(

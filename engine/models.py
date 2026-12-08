@@ -2,9 +2,12 @@
 
 from datetime import datetime, timezone
 from enum import Enum
+import re
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_SAFE_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 
 def utc_now_iso() -> str:
@@ -12,12 +15,44 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class ArtifactKind(str, Enum):
+    """Distinct v3.0 learning data types preventing conflation of events with rules."""
+
+    EXPERIENCE = "EXPERIENCE"
+    OBSERVATION = "OBSERVATION"
+    KNOWLEDGE = "KNOWLEDGE"
+    RECOVERY_RULE = "RECOVERY_RULE"
+    SKILL = "SKILL"
+    GLOBAL_RULE = "GLOBAL_RULE"
+
+
+class FailureCategory(str, Enum):
+    """Fine-grained failure taxonomy for evidence-based causal recovery matching."""
+
+    TOOL_INVOCATION_REJECTED = "tool_invocation_rejected"
+    AGENT_ALREADY_RUNNING = "agent_already_running"
+    MISSING_DEPENDENCY = "missing_dependency"
+    INVALID_ARGUMENT = "invalid_argument"
+    SYNTAX_ERROR = "syntax_error"
+    PATH_ERROR = "path_error"
+    PERMISSION_DENIED = "permission_denied"
+    TIMEOUT = "timeout"
+    NETWORK_FAILURE = "network_failure"
+    TEST_FAILURE = "test_failure"
+    RESOURCE_EXHAUSTION = "resource_exhaustion"
+    CONFIGURATION_MISMATCH = "configuration_mismatch"
+    CONTEXT_MISMATCH = "context_mismatch"
+    UNKNOWN_FAILURE = "unknown_failure"
+
+
 class KnowledgeCategory(str, Enum):
     """Classification buckets for extracted engineering knowledge."""
 
     EXPERIENCE = "experience"
+    OBSERVATION = "observation"
     FAILURE_PATTERN = "failure_pattern"
     TECHNICAL = "technical"
+    RECOVERY_RULE = "recovery_rule"
     WORKFLOW = "workflow"
     SKILL_CANDIDATE = "skill_candidate"
     RULE_CANDIDATE = "rule_candidate"
@@ -25,11 +60,22 @@ class KnowledgeCategory(str, Enum):
 
 
 class KnowledgeStatus(str, Enum):
-    """Lifecycle verification states for stored knowledge items."""
+    """Lifecycle verification states for stored knowledge items (v3.0 + v2 compatible)."""
 
+    COLLECTED = "COLLECTED"
+    NORMALIZED = "NORMALIZED"
+    CANDIDATE = "CANDIDATE"
+    VALIDATED = "VALIDATED"
+    VERIFIED = "VERIFIED"
+    ACTIVE = "ACTIVE"
+    REJECTED = "REJECTED"
+    STALE = "STALE"
+    CONFLICTED = "CONFLICTED"
+    QUARANTINED = "QUARANTINED"
+    REVOKED = "REVOKED"
+    # Legacy v2 compatibility states
     RAW = "RAW"
     UNDER_REVIEW = "UNDER_REVIEW"
-    VERIFIED = "VERIFIED"
     DEPRECATED = "DEPRECATED"
     INVALID = "INVALID"
     SUPERSEDED = "SUPERSEDED"
@@ -77,7 +123,19 @@ class KnowledgeItem(BaseModel):
 
     item_id: str
     title: str = Field(min_length=1, max_length=200)
+
+    @field_validator("item_id")
+    @classmethod
+    def _validate_safe_item_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not _SAFE_RECORD_ID_RE.match(cleaned):
+            raise ValueError(f"Invalid item_id {value!r}: must match ^[A-Za-z0-9_.:-]+$")
+        return cleaned
     category: KnowledgeCategory
+    artifact_kind: ArtifactKind = ArtifactKind.KNOWLEDGE
+    failure_category: str = ""
+    causal_signature: str = ""
+    source_session_id: str = ""
     status: KnowledgeStatus = KnowledgeStatus.RAW
     summary: str = Field(min_length=1)
     content: str = Field(min_length=1)
@@ -85,6 +143,10 @@ class KnowledgeItem(BaseModel):
     tech_context: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    verification_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    environment_fit: float = Field(default=1.0, ge=0.0, le=1.0)
+    environment_scope: str = "windows"
+    related_item_ids: list[str] = Field(default_factory=list)
     certainty: CauseCertainty = CauseCertainty.UNVERIFIED
     verification_evidence: str = ""
     known_limitations: str = ""
@@ -169,6 +231,14 @@ class ImprovementProposal(BaseModel):
 
     proposal_id: str
     title: str
+
+    @field_validator("proposal_id")
+    @classmethod
+    def _validate_safe_proposal_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not _SAFE_RECORD_ID_RE.match(cleaned):
+            raise ValueError(f"Invalid proposal_id {value!r}: must match ^[A-Za-z0-9_.:-]+$")
+        return cleaned
     current_behavior: str
     observed_limitation: str
     proposed_improvement: str
@@ -488,6 +558,51 @@ class RuntimeTaskStatus(str, Enum):
     CANCELED = "canceled"
 
 
+class AgentLifecycleState(str, Enum):
+    """Managed lifecycle states for subagent workers (Section 5.3)."""
+
+    CREATED = "CREATED"
+    RUNNING = "RUNNING"
+    WAITING = "WAITING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class TaskLifecycleStage(str, Enum):
+    """Standardized end-to-end task execution workflow stages (Section 9.1)."""
+
+    INTAKE = "INTAKE"
+    CLASSIFICATION = "CLASSIFICATION"
+    PLANNING = "PLANNING"
+    EXECUTION = "EXECUTION"
+    INTEGRATION = "INTEGRATION"
+    VERIFICATION = "VERIFICATION"
+    COMPLETION = "COMPLETION"
+    BLOCKED = "BLOCKED"
+    FAILED = "FAILED"
+    NEEDS_HUMAN_APPROVAL = "NEEDS_HUMAN_APPROVAL"
+    CANCELLED = "CANCELLED"
+
+
+class EngineeringLevel(str, Enum):
+    """Proportional engineering rigor tiers reconciling Ponytail and Pydantic/ENG-TEST-001 (Section 7.2)."""
+
+    LEVEL_1_SIMPLE = "level_1_simple"
+    LEVEL_2_NORMAL = "level_2_normal"
+    LEVEL_3_CRITICAL = "level_3_critical"
+
+
+class GitDeliveryState(str, Enum):
+    """Explicit Git delivery milestones never conflated into generic 'completed' (Section 9.4)."""
+
+    LOCAL_IMPLEMENTED = "LOCAL_IMPLEMENTED"
+    LOCAL_TESTED = "LOCAL_TESTED"
+    COMMITTED = "COMMITTED"
+    PUSHED = "PUSHED"
+    REMOTE_VERIFIED = "REMOTE_VERIFIED"
+
+
 class AgentAssignment(BaseModel):
     """Role, instance, configuration, session, and skill assignment for one agent slot."""
 
@@ -575,6 +690,14 @@ class SkillSpec(BaseModel):
 
     skill_id: str
     name: str
+
+    @field_validator("skill_id")
+    @classmethod
+    def _validate_safe_skill_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not _SAFE_RECORD_ID_RE.match(cleaned):
+            raise ValueError(f"Invalid skill_id {value!r}: must match ^[A-Za-z0-9_.:-]+$")
+        return cleaned
     purpose: str
     scope: str
     triggers: list[str] = Field(default_factory=list)
@@ -768,5 +891,65 @@ class CausalRecoveryLesson(BaseModel):
     error_symptom: str
     recovery_action: str
     verified_by_tests: bool = False
+    failure_category: str = FailureCategory.UNKNOWN_FAILURE.value
+    artifact_kind: ArtifactKind = ArtifactKind.RECOVERY_RULE
+    target_status: KnowledgeStatus = KnowledgeStatus.VERIFIED
+    pattern_confidence: float = Field(default=0.78, ge=0.0, le=1.0)
+    verification_score: float = Field(default=0.70, ge=0.0, le=1.0)
+    environment_fit: float = Field(default=1.0, ge=0.0, le=1.0)
+    causal_signature: str = ""
+    evidence_summary: str = ""
+
+
+class CommandIntegrityResult(BaseModel):
+    """Deterministic validation result checking whether a command/instruction is untruncated."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_complete: bool
+    reasons: list[str] = Field(default_factory=list)
+    has_session_uuid: bool = False
+    has_ephemeral_scratch: bool = False
+
+
+class CausalLinkAssessment(BaseModel):
+    """Evidence-based assessment deciding whether step B actually fixed failed step A."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_causal: bool
+    failure_category: FailureCategory
+    artifact_kind: ArtifactKind = ArtifactKind.OBSERVATION
+    target_status: KnowledgeStatus = KnowledgeStatus.CANDIDATE
+    pattern_confidence: float = Field(default=0.3, ge=0.0, le=1.0)
+    verification_score: float = Field(default=0.2, ge=0.0, le=1.0)
+    environment_fit: float = Field(default=1.0, ge=0.0, le=1.0)
+    evidence_reasons: list[str] = Field(default_factory=list)
+    rejection_reason: str = ""
+
+
+class LearningEffectivenessReport(BaseModel):
+    """Honest quality and reuse metrics for the Causal Learning Engine (Section 3.9)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_knowledge_items: int = 0
+    active_items: int = 0
+    verified_items: int = 0
+    candidate_or_validated_items: int = 0
+    quarantined_or_rejected_items: int = 0
+    revoked_items: int = 0
+    stale_items: int = 0
+    conflicted_items: int = 0
+    recovery_success_rate: float | None = None
+    false_positive_learning_rate: float = 0.0
+    knowledge_reuse_rate: float = 0.0
+    knowledge_rejection_rate: float = 0.0
+    stale_knowledge_rate: float = 0.0
+    duplicate_knowledge_rate: float = 0.0
+    context_token_overhead_avg_bytes: int = 0
+    misapplied_recovery_count: int = 0
+    repeated_error_after_learning_count: int = 0
+    test_verified_recovery_ratio: float = 0.0
 
 

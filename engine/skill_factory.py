@@ -4,7 +4,13 @@ from pathlib import Path
 import re
 import uuid
 
+from engine.causal_learning import (
+    extract_embedded_recovery_command,
+    inspect_command_integrity,
+    sanitize_instruction_text,
+)
 from engine.models import (
+    ArtifactKind,
     ImprovementProposal,
     KnowledgeStatus,
     SkillGapReport,
@@ -33,9 +39,15 @@ def discover_existing_skills(
     """Collect installed, plugin, and registered skill descriptions without loading full bodies."""
     found: dict[str, str] = {}
     default_roots = [
+        Path.home() / ".agents" / "skills",
         Path.home() / ".gemini" / "config" / "skills",
         Path(__file__).resolve().parent.parent / "skills",
     ]
+    plugins_root = Path.home() / ".gemini" / "config" / "plugins"
+    if extra_skill_roots is None and plugins_root.exists():
+        for pdir in sorted(plugins_root.iterdir()):
+            if pdir.is_dir() and (pdir / "skills").exists():
+                default_roots.append(pdir / "skills")
     roots = list(extra_skill_roots) if extra_skill_roots is not None else default_roots
     for root in roots:
         if not root.exists():
@@ -124,7 +136,7 @@ def render_skill_markdown(spec: SkillSpec) -> str:
         f"## 11. Version & Status\n- Skill ID: `{spec.skill_id}`\n- Version: `{spec.version}`\n- Status: `{spec.status.value}`\n- Domain: `{spec.domain}`\n- Body Hash: `{spec.body_hash}`",
         "## 12. Improvement Changelog\n" + ("\n".join(f"- {c}" for c in spec.changelog) if spec.changelog else "- Initial draft"),
     ]
-    return redact_text("\n\n".join(lines)) + "\n"
+    return sanitize_instruction_text("\n\n".join(lines)) + "\n"
 
 
 def create_skill_draft(
@@ -135,6 +147,18 @@ def create_skill_draft(
     missing = [f for f in _REQUIRED_LIST_FIELDS if not getattr(spec, f)]
     if missing:
         raise ValueError(f"SkillSpec missing required sections: {missing}")
+
+    # Enforce command integrity: block draft skills containing truncated commands (e.g. `use Ge`, `| Sel`, unclosed quotes)
+    for step_text in spec.procedure:
+        embedded = extract_embedded_recovery_command(step_text)
+        if not embedded:
+            m_inline = re.search(r"\b(?:use\s+`?([^`]+?)`?)$", step_text.strip())
+            embedded = m_inline.group(1).strip() if m_inline else step_text.strip()
+        integrity = inspect_command_integrity(embedded)
+        if not integrity.is_complete:
+            raise ValueError(
+                f"SkillSpec procedure contains truncated or incomplete command ({integrity.reasons}): {embedded!r}"
+            )
 
     candidate_hash = compute_body_hash(
         spec.purpose,
@@ -214,6 +238,14 @@ def promote_skill(
         )
     if not spec.test_evidence.strip() or not spec.cost_benefit_evidence.strip():
         raise ValueError("Skill lacks required test or cost/benefit evidence for promotion.")
+
+    if target_status == SkillLifecycleStatus.DEPLOYED:
+        linked_prop_id = f"prop-{skill_id}"
+        for prop in store.list_proposals():
+            if prop.proposal_id == linked_prop_id and prop.requires_user_approval and prop.status != "approved":
+                raise PermissionError(
+                    f"HUMAN-APPROVAL-001: Proposal {linked_prop_id!r} must be human-approved before DEPLOYED promotion."
+                )
 
     spec.status = target_status
     note = evidence.strip() or spec.test_evidence
@@ -342,7 +374,9 @@ def auto_crystallize_skill_drafts(
     causal_items = [
         item
         for item in verified_items
-        if item.status == KnowledgeStatus.VERIFIED and "causal_recovery" in item.tags
+        if item.status in {KnowledgeStatus.ACTIVE, KnowledgeStatus.VERIFIED}
+        and item.artifact_kind not in {ArtifactKind.EXPERIENCE, ArtifactKind.OBSERVATION}
+        and ("causal_recovery" in item.tags or item.artifact_kind == ArtifactKind.RECOVERY_RULE)
     ]
     if len(causal_items) < min_lessons:
         return []
@@ -361,7 +395,7 @@ def auto_crystallize_skill_drafts(
         clusters.setdefault(key, []).append(item)
 
         ev_match = _SESSION_EVIDENCE_RE.search(item.verification_evidence)
-        sess_id = ev_match.group(1) if ev_match else item.item_id
+        sess_id = item.source_session_id or (ev_match.group(1) if ev_match else item.item_id)
         session_map.setdefault(key, set()).add(sess_id)
 
     existing_slugs = {
@@ -392,9 +426,9 @@ def auto_crystallize_skill_drafts(
             continue
 
         top_lessons = cluster_lessons[:6]
-        procedure = [redact_text(les.summary[:200]) for les in top_lessons]
+        procedure = [sanitize_instruction_text(les.summary) for les in top_lessons]
         test_cases = [
-            redact_text(f"Verify recovery rule ({les.item_id}): {les.title[:120]}")
+            sanitize_instruction_text(f"Verify recovery rule ({les.item_id}): {les.title}")
             for les in top_lessons[:3]
         ]
         purpose = (

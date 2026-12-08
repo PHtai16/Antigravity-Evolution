@@ -12,21 +12,33 @@ import sqlite3
 from typing import Any
 import uuid
 
+from engine.causal_learning import (
+    classify_failure_category,
+    compute_environment_fit,
+    evaluate_causal_link,
+    extract_embedded_recovery_command,
+    inspect_command_integrity,
+    sanitize_instruction_text,
+)
+from engine.guards_core import detect_untrusted_override
 from engine.models import (
     AgentAssignment,
     AgentMetricRecord,
     ApprovalAuditRecord,
+    ArtifactKind,
     CauseCertainty,
     CompletionGateResult,
     CoordinationPattern,
     CostLedgerEntry,
     ExperienceRecord,
+    FailureCategory,
     FailurePattern,
     ImprovementProposal,
     KnowledgeCategory,
     KnowledgeItem,
     KnowledgeStatus,
     KnowledgeVersion,
+    LearningEffectivenessReport,
     LearningEvent,
     MaintenanceReport,
     ModelTier,
@@ -47,13 +59,36 @@ from engine.redactor import redact_data, redact_text
 logger = logging.getLogger(__name__)
 
 DEFAULT_STORE_DIR = Path.home() / ".gemini" / "antigravity" / "evolution-store"
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 _STATUS_RANK: dict[str, int] = {
+    KnowledgeStatus.ACTIVE.value: 4,
     KnowledgeStatus.VERIFIED.value: 3,
+    KnowledgeStatus.VALIDATED.value: 2,
     KnowledgeStatus.UNDER_REVIEW.value: 2,
-    KnowledgeStatus.RAW.value: 1,
+    KnowledgeStatus.CANDIDATE.value: 1,
+    KnowledgeStatus.NORMALIZED.value: 1,
+    KnowledgeStatus.COLLECTED.value: 0,
+    KnowledgeStatus.RAW.value: 0,
 }
+
+_TRUSTED_CONTEXT_STATUSES: tuple[str, ...] = (
+    KnowledgeStatus.ACTIVE.value,
+    KnowledgeStatus.VERIFIED.value,
+)
+
+_RETIRED_OR_BLOCKED_STATUSES: frozenset[str] = frozenset(
+    {
+        KnowledgeStatus.REJECTED.value,
+        KnowledgeStatus.STALE.value,
+        KnowledgeStatus.CONFLICTED.value,
+        KnowledgeStatus.QUARANTINED.value,
+        KnowledgeStatus.REVOKED.value,
+        KnowledgeStatus.DEPRECATED.value,
+        KnowledgeStatus.INVALID.value,
+        KnowledgeStatus.SUPERSEDED.value,
+    }
+)
 
 _CERTAINTY_RANK: dict[str, int] = {
     CauseCertainty.CONFIRMED.value: 3,
@@ -167,13 +202,18 @@ class EvolutionStore:
     def _ensure_columns(
         conn: sqlite3.Connection, table: str, columns: dict[str, str]
     ) -> None:
-        """Idempotently add missing columns to existing SQLite tables."""
+        """Idempotently add missing columns to existing SQLite tables with strict identifier validation."""
+        ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+        if not ident_re.match(table):
+            raise ValueError(f"Unsafe SQLite table identifier: {table!r}")
         existing = {
-            row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            row["name"] for row in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
         }
         for col_name, col_def in columns.items():
+            if not ident_re.match(col_name):
+                raise ValueError(f"Unsafe SQLite column identifier: {col_name!r}")
             if col_name not in existing:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{col_name}" {col_def}')
 
     def get_schema_version(self) -> int:
         """Return the current SQLite PRAGMA user_version for evolution.db."""
@@ -500,6 +540,14 @@ class EvolutionStore:
                     "staleness_checked_at": "TEXT",
                     "helpful_count": "INTEGER NOT NULL DEFAULT 0",
                     "ineffective_count": "INTEGER NOT NULL DEFAULT 0",
+                    "artifact_kind": "TEXT NOT NULL DEFAULT 'KNOWLEDGE'",
+                    "failure_category": "TEXT NOT NULL DEFAULT ''",
+                    "causal_signature": "TEXT NOT NULL DEFAULT ''",
+                    "source_session_id": "TEXT NOT NULL DEFAULT ''",
+                    "verification_score": "REAL NOT NULL DEFAULT 0.5",
+                    "environment_fit": "REAL NOT NULL DEFAULT 1.0",
+                    "environment_scope": "TEXT NOT NULL DEFAULT 'windows'",
+                    "related_item_ids_json": "TEXT NOT NULL DEFAULT '[]'",
                 },
             )
             conn.executescript(
@@ -614,6 +662,10 @@ class EvolutionStore:
                 "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
                 (5, "Phase 2.4 FTS5 BM25 full-text index and closed-loop lesson effectiveness counters", now),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (6, "Evolution 3.0 causal learning lifecycle, artifact kinds, truncation quarantine, and multi-axis scores", now),
+            )
             conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
     def rollback_schema_to_v1(self) -> int:
@@ -670,14 +722,20 @@ class EvolutionStore:
         db_file = backup_dir / "evolution.db"
         if not db_file.exists():
             raise FileNotFoundError(f"Backup database missing at {db_file}")
+        ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
         with closing(sqlite3.connect(db_file, timeout=5.0)) as conn:
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
             fk_issues = conn.execute("PRAGMA foreign_key_check").fetchall()
             user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            tables = {
-                t[0]: int(conn.execute(f"SELECT COUNT(*) FROM {t[0]}").fetchone()[0])
+            table_names = [
+                str(t[0])
                 for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            }
+            ]
+            tables: dict[str, int] = {}
+            for tbl in table_names:
+                if not ident_re.match(tbl):
+                    raise ValueError(f"Backup database contains unsafe table identifier: {tbl!r}")
+                tables[tbl] = int(conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0])
         return {
             "valid": integrity == "ok" and len(fk_issues) == 0,
             "integrity": integrity,
@@ -706,9 +764,59 @@ class EvolutionStore:
 
     @staticmethod
     def _sanitize_knowledge(item: KnowledgeItem) -> KnowledgeItem:
-        """Return a redacted copy of a KnowledgeItem with updated hash."""
+        """Return a redacted, UUID-stripped, truncation-checked copy of a KnowledgeItem."""
+        preserved_session_id = item.source_session_id
+        if not preserved_session_id:
+            ev_uuid = re.search(
+                r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+                f"{item.title} {item.verification_evidence}",
+                re.IGNORECASE,
+            )
+            if ev_uuid:
+                preserved_session_id = ev_uuid.group(0)
+
         payload = redact_data(item.model_dump())
+        for text_field in ("title", "summary", "content", "known_limitations"):
+            if isinstance(payload.get(text_field), str):
+                cleaned_val = sanitize_instruction_text(payload[text_field])
+                if text_field == "title":
+                    cleaned_val = cleaned_val[:200]
+                payload[text_field] = cleaned_val
+        payload["source_session_id"] = redact_text(preserved_session_id)
+
         sanitized = KnowledgeItem.model_validate(payload)
+
+        # Enforce prompt-injection / untrusted override quarantine before storage or context injection
+        override_scan = detect_untrusted_override(
+            f"{sanitized.title}\n{sanitized.summary}\n{sanitized.content}"
+        )
+        if override_scan["suspicious"] and sanitized.status not in {
+            KnowledgeStatus.REVOKED,
+            KnowledgeStatus.REJECTED,
+            KnowledgeStatus.INVALID,
+        }:
+            sanitized.status = KnowledgeStatus.QUARANTINED
+            inj_note = (
+                "Auto-quarantined due to untrusted policy-override pattern: "
+                + ",".join(override_scan["matched_patterns"])
+            )
+            sanitized.known_limitations = f"{sanitized.known_limitations}; {inj_note}".strip("; ")
+
+        # Enforce hard invariant: recovery instructions with truncated commands are QUARANTINED
+        embedded_cmd = extract_embedded_recovery_command(sanitized.summary, sanitized.content)
+        if embedded_cmd:
+            integrity = inspect_command_integrity(embedded_cmd)
+            if not integrity.is_complete and sanitized.status in {
+                KnowledgeStatus.ACTIVE,
+                KnowledgeStatus.VERIFIED,
+                KnowledgeStatus.VALIDATED,
+            }:
+                sanitized.status = KnowledgeStatus.QUARANTINED
+                note = f"Auto-quarantined due to truncated recovery command: {','.join(integrity.reasons)}"
+                sanitized.known_limitations = (
+                    f"{sanitized.known_limitations}; {note}".strip("; ")
+                )
+
         sanitized.content_hash = compute_content_hash(sanitized.title, sanitized.content)
         return sanitized
 
@@ -716,10 +824,19 @@ class EvolutionStore:
     def _row_to_knowledge(row: sqlite3.Row) -> KnowledgeItem:
         """Convert a SQLite row into a validated KnowledgeItem."""
         keys = set(row.keys())
+        raw_kind = row["artifact_kind"] if "artifact_kind" in keys and row["artifact_kind"] else "KNOWLEDGE"
+        try:
+            kind = ArtifactKind(raw_kind)
+        except ValueError:
+            kind = ArtifactKind.KNOWLEDGE
         return KnowledgeItem(
             item_id=row["item_id"],
             title=row["title"],
             category=KnowledgeCategory(row["category"]),
+            artifact_kind=kind,
+            failure_category=row["failure_category"] if "failure_category" in keys and row["failure_category"] else "",
+            causal_signature=row["causal_signature"] if "causal_signature" in keys and row["causal_signature"] else "",
+            source_session_id=row["source_session_id"] if "source_session_id" in keys and row["source_session_id"] else "",
             status=KnowledgeStatus(row["status"]),
             summary=row["summary"],
             content=row["content"],
@@ -727,6 +844,26 @@ class EvolutionStore:
             tech_context=json.loads(row["tech_context_json"]),
             tags=json.loads(row["tags_json"]),
             confidence=float(row["confidence"]),
+            verification_score=(
+                float(row["verification_score"])
+                if "verification_score" in keys and row["verification_score"] is not None
+                else 0.5
+            ),
+            environment_fit=(
+                float(row["environment_fit"])
+                if "environment_fit" in keys and row["environment_fit"] is not None
+                else 1.0
+            ),
+            environment_scope=(
+                row["environment_scope"]
+                if "environment_scope" in keys and row["environment_scope"]
+                else "windows"
+            ),
+            related_item_ids=(
+                json.loads(row["related_item_ids_json"])
+                if "related_item_ids_json" in keys and row["related_item_ids_json"]
+                else []
+            ),
             certainty=CauseCertainty(row["certainty"]),
             verification_evidence=row["verification_evidence"],
             known_limitations=row["known_limitations"],
@@ -842,16 +979,22 @@ class EvolutionStore:
             conn.execute(
                 """
                 INSERT INTO knowledge_items (
-                    item_id, title, category, status, summary, content, source,
-                    tech_context_json, tags_json, confidence, certainty,
+                    item_id, title, category, artifact_kind, failure_category,
+                    causal_signature, source_session_id, status, summary, content, source,
+                    tech_context_json, tags_json, confidence, verification_score,
+                    environment_fit, environment_scope, related_item_ids_json, certainty,
                     verification_evidence, known_limitations, usage_count,
                     helpful_count, ineffective_count, version,
                     content_hash, source_commit, file_hashes_json, ttl_hours,
                     staleness_checked_at, created_at, last_verified_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_id) DO UPDATE SET
                     title = excluded.title,
                     category = excluded.category,
+                    artifact_kind = excluded.artifact_kind,
+                    failure_category = excluded.failure_category,
+                    causal_signature = excluded.causal_signature,
+                    source_session_id = excluded.source_session_id,
                     status = excluded.status,
                     summary = excluded.summary,
                     content = excluded.content,
@@ -859,6 +1002,10 @@ class EvolutionStore:
                     tech_context_json = excluded.tech_context_json,
                     tags_json = excluded.tags_json,
                     confidence = excluded.confidence,
+                    verification_score = excluded.verification_score,
+                    environment_fit = excluded.environment_fit,
+                    environment_scope = excluded.environment_scope,
+                    related_item_ids_json = excluded.related_item_ids_json,
                     certainty = excluded.certainty,
                     verification_evidence = excluded.verification_evidence,
                     known_limitations = excluded.known_limitations,
@@ -878,6 +1025,10 @@ class EvolutionStore:
                     sanitized.item_id,
                     sanitized.title,
                     sanitized.category.value,
+                    sanitized.artifact_kind.value,
+                    sanitized.failure_category,
+                    sanitized.causal_signature,
+                    sanitized.source_session_id,
                     sanitized.status.value,
                     sanitized.summary,
                     sanitized.content,
@@ -885,6 +1036,10 @@ class EvolutionStore:
                     json.dumps(sanitized.tech_context),
                     json.dumps(sanitized.tags),
                     sanitized.confidence,
+                    sanitized.verification_score,
+                    sanitized.environment_fit,
+                    sanitized.environment_scope,
+                    json.dumps(sanitized.related_item_ids),
                     sanitized.certainty.value,
                     sanitized.verification_evidence,
                     sanitized.known_limitations,
@@ -996,6 +1151,11 @@ class EvolutionStore:
             KnowledgeStatus.INVALID,
             KnowledgeStatus.DEPRECATED,
             KnowledgeStatus.SUPERSEDED,
+            KnowledgeStatus.REVOKED,
+            KnowledgeStatus.QUARANTINED,
+            KnowledgeStatus.STALE,
+            KnowledgeStatus.REJECTED,
+            KnowledgeStatus.CONFLICTED,
         }:
             raise ValueError(f"Invalid retirement status: {target_status.value}")
         if not reason.strip():
@@ -1009,6 +1169,186 @@ class EvolutionStore:
             change_description=f"Marked {target_status.value}",
             reason=reason,
         )
+
+    def activate_knowledge(
+        self,
+        item_id: str,
+        reason: str = "Activated for runtime context injection",
+    ) -> KnowledgeItem:
+        """Promote a VERIFIED item to ACTIVE after checking truncation, staleness, and conflicts.
+
+        Args:
+            item_id: Identifier of the VERIFIED knowledge item.
+            reason: Rationale for activation.
+
+        Returns:
+            Updated KnowledgeItem at status ACTIVE.
+
+        Raises:
+            KeyError: If item_id does not exist.
+            ValueError: If item is not VERIFIED/ACTIVE, is stale, is conflicted, or is truncated.
+        """
+        existing = self.get_knowledge(item_id)
+        if existing is None:
+            raise KeyError(f"Knowledge item {item_id!r} not found.")
+        if existing.status not in {KnowledgeStatus.VERIFIED, KnowledgeStatus.ACTIVE}:
+            raise ValueError(
+                f"Cannot activate item {item_id!r} from status {existing.status.value}; must be VERIFIED first."
+            )
+        if self.is_item_stale(existing):
+            raise ValueError(f"Cannot activate stale item {item_id!r}.")
+        embedded_cmd = extract_embedded_recovery_command(existing.summary, existing.content)
+        if embedded_cmd:
+            integrity = inspect_command_integrity(embedded_cmd)
+            if not integrity.is_complete:
+                raise ValueError(
+                    f"Cannot activate truncated recovery item {item_id!r}: {integrity.reasons}"
+                )
+        existing.status = KnowledgeStatus.ACTIVE
+        existing.verification_score = max(existing.verification_score, 0.80)
+        return self.upsert_knowledge(
+            existing,
+            change_description="Promoted VERIFIED -> ACTIVE",
+            reason=reason,
+        )
+
+    def detect_and_mark_conflicts(self) -> list[tuple[str, str]]:
+        """Identify active/verified recovery rules sharing a failure signature with contradictory fixes.
+
+        Returns:
+            List of conflicting (item_id_a, item_id_b) pairs transitioned to CONFLICTED.
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM knowledge_items WHERE status IN (?, ?)",
+                (KnowledgeStatus.ACTIVE.value, KnowledgeStatus.VERIFIED.value),
+            ).fetchall()
+
+        items = [self._row_to_knowledge(r) for r in rows]
+        by_sig: dict[str, list[KnowledgeItem]] = {}
+        when_re = re.compile(r"^When\s+`([^`]+)`\s+fails\s+with\s+`([^`]+)`", re.IGNORECASE)
+
+        for item in items:
+            sig = item.causal_signature.strip().lower()
+            if not sig:
+                m_when = when_re.search(item.summary.strip())
+                if m_when:
+                    sig = f"{m_when.group(1).strip().lower()}::{m_when.group(2).strip().lower()}"
+            if sig:
+                by_sig.setdefault(sig, []).append(item)
+
+        conflict_pairs: list[tuple[str, str]] = []
+        for _, group in by_sig.items():
+            if len(group) < 2:
+                continue
+            fixes = {
+                it.item_id: (
+                    extract_embedded_recovery_command(it.summary, it.content) or it.summary
+                ).strip().lower()
+                for it in group
+            }
+            if len(set(fixes.values())) <= 1:
+                continue
+
+            group_ids = [it.item_id for it in group]
+            for idx, item_a in enumerate(group):
+                for item_b in group[idx + 1 :]:
+                    if fixes[item_a.item_id] != fixes[item_b.item_id]:
+                        conflict_pairs.append((item_a.item_id, item_b.item_id))
+
+            for it in group:
+                peers = [gid for gid in group_ids if gid != it.item_id]
+                it.related_item_ids = sorted(set([*it.related_item_ids, *peers]))
+                it.status = KnowledgeStatus.CONFLICTED
+                self.upsert_knowledge(
+                    it,
+                    change_description="Marked CONFLICTED",
+                    reason=f"Contradictory recovery instruction against {','.join(peers)}",
+                )
+        return conflict_pairs
+
+    def revoke_knowledge(
+        self,
+        item_id: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Revoke a verified/active knowledge item and cascade quarantine to dependent skills/failures.
+
+        Args:
+            item_id: Identifier of the item to revoke.
+            reason: Audit rationale for revocation.
+
+        Returns:
+            Dictionary reporting revoked_item_id, affected_skills, and affected_failure_patterns.
+        """
+        if not reason.strip():
+            raise ValueError("A non-empty reason is required to revoke knowledge.")
+        existing = self.get_knowledge(item_id)
+        if existing is None:
+            raise KeyError(f"Knowledge item {item_id!r} not found.")
+        prev_ver = existing.version
+        prev_state = existing.status.value
+        existing.status = KnowledgeStatus.REVOKED
+        saved = self.upsert_knowledge(
+            existing,
+            change_description="Marked REVOKED",
+            reason=reason,
+        )
+
+        affected_skills: list[str] = []
+        for spec in self.list_skill_specs():
+            if spec.status in {SkillLifecycleStatus.DEPRECATED, SkillLifecycleStatus.ROLLED_BACK}:
+                continue
+            blob = " ".join([spec.source_item_id, *spec.procedure, *spec.test_cases])
+            if spec.source_item_id == item_id or item_id in blob:
+                spec.status = SkillLifecycleStatus.DEPRECATED
+                spec.changelog = [*spec.changelog, f"Deprecated due to revoked source knowledge {item_id}: {reason}"]
+                updated_sk = self.save_skill_spec(
+                    spec,
+                    change_reason=f"Source knowledge {item_id} revoked",
+                )
+                if updated_sk.skill_path and Path(updated_sk.skill_path).exists():
+                    from engine.skill_factory import render_skill_markdown  # noqa: PLC0415
+
+                    Path(updated_sk.skill_path).write_text(
+                        render_skill_markdown(updated_sk),
+                        encoding="utf-8",
+                    )
+                affected_skills.append(spec.skill_id)
+
+        affected_failures: list[str] = []
+        derived_fail_id = f"fail-{item_id[-8:]}"
+        with closing(self._connect()) as conn, conn:
+            f_rows = conn.execute("SELECT failure_id, related_items_json FROM failure_patterns").fetchall()
+            for f_row in f_rows:
+                fid = str(f_row["failure_id"])
+                rel = json.loads(f_row["related_items_json"] or "[]")
+                if fid == derived_fail_id or item_id in rel:
+                    conn.execute(
+                        "UPDATE failure_patterns SET certainty = ?, resolution = '' WHERE failure_id = ?",
+                        (CauseCertainty.UNVERIFIED.value, fid),
+                    )
+                    affected_failures.append(fid)
+
+        self._record_rollback_audit(
+            RollbackAuditRecord(
+                rollback_id=f"rev-{uuid.uuid4().hex[:8]}",
+                target_type="knowledge_revocation",
+                target_id=item_id,
+                previous_version=prev_ver,
+                new_version=saved.version,
+                previous_state=prev_state,
+                current_state=saved.status.value,
+                reason=reason,
+                verified=True,
+            )
+        )
+        return {
+            "revoked_item_id": item_id,
+            "new_version": saved.version,
+            "affected_skills": affected_skills,
+            "affected_failure_patterns": affected_failures,
+        }
 
     def rollback_knowledge(
         self,
@@ -1107,12 +1447,16 @@ class EvolutionStore:
             List of item IDs transitioned to DEPRECATED.
         """
         active_statuses = (
+            KnowledgeStatus.ACTIVE.value,
             KnowledgeStatus.VERIFIED.value,
+            KnowledgeStatus.VALIDATED.value,
+            KnowledgeStatus.CANDIDATE.value,
             KnowledgeStatus.UNDER_REVIEW.value,
         )
+        placeholders_st = ",".join("?" for _ in active_statuses)
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM knowledge_items WHERE status IN (?, ?)",
+                f"SELECT * FROM knowledge_items WHERE status IN ({placeholders_st})",
                 active_statuses,
             ).fetchall()
 
@@ -1156,12 +1500,17 @@ class EvolutionStore:
         """
         allowed_statuses = (
             [
+                KnowledgeStatus.ACTIVE.value,
                 KnowledgeStatus.VERIFIED.value,
+                KnowledgeStatus.VALIDATED.value,
+                KnowledgeStatus.CANDIDATE.value,
+                KnowledgeStatus.NORMALIZED.value,
+                KnowledgeStatus.COLLECTED.value,
                 KnowledgeStatus.UNDER_REVIEW.value,
                 KnowledgeStatus.RAW.value,
             ]
             if include_unverified
-            else [KnowledgeStatus.VERIFIED.value]
+            else [KnowledgeStatus.ACTIVE.value, KnowledgeStatus.VERIFIED.value]
         )
         placeholders = ",".join("?" for _ in allowed_statuses)
         fts_expr = _build_fts5_or_query(keywords)
@@ -1254,7 +1603,7 @@ class EvolutionStore:
                 if (
                     item.ineffective_count >= 3
                     and item.ineffective_count > item.helpful_count
-                    and item.status == KnowledgeStatus.VERIFIED
+                    and item.status in {KnowledgeStatus.VERIFIED, KnowledgeStatus.ACTIVE}
                 ):
                     item.status = KnowledgeStatus.UNDER_REVIEW
                     demoted = True
@@ -1459,12 +1808,19 @@ class EvolutionStore:
         return sanitized
 
     @staticmethod
-    def _proposal_content_hash(proposal: ImprovementProposal) -> str:
-        """Compute canonical hash over proposal body to detect post-approval tampering."""
+    def _proposal_content_hash(
+        proposal: ImprovementProposal,
+        audit_notes: set[str] | None = None,
+    ) -> str:
+        """Compute canonical hash over proposal body (excluding immutable audit notes) to detect tampering."""
+        ignored_notes = audit_notes or set()
+        canonical_changes = [c for c in proposal.required_changes if c not in ignored_notes]
         norm = json.dumps(
             {
                 "title": proposal.title,
                 "proposed_improvement": proposal.proposed_improvement,
+                "potential_risks": proposal.potential_risks,
+                "required_changes": canonical_changes,
                 "validation_strategy": proposal.validation_strategy,
                 "rollback_strategy": proposal.rollback_strategy,
                 "requires_user_approval": proposal.requires_user_approval,
@@ -1551,16 +1907,27 @@ class EvolutionStore:
     def save_proposal(self, proposal: ImprovementProposal) -> ImprovementProposal:
         """Persist an ImprovementProposal atomically, preserving decisions and detecting stale approvals."""
         sanitized = ImprovementProposal.model_validate(redact_data(proposal.model_dump()))
-        content_hash = self._proposal_content_hash(sanitized)
         with closing(self._connect()) as conn:
             conn.isolation_level = None
             conn.execute("BEGIN IMMEDIATE")
             try:
+                audit_rows = conn.execute(
+                    "SELECT reason FROM approval_audit WHERE proposal_id = ? AND reason != ''",
+                    (sanitized.proposal_id,),
+                ).fetchall()
+                audit_notes = {str(r["reason"]) for r in audit_rows}
+                content_hash = self._proposal_content_hash(sanitized, audit_notes=audit_notes)
                 existing = conn.execute(
                     "SELECT status, approved_content_hash, approved_by, approved_at FROM improvement_proposals WHERE proposal_id = ?",
                     (sanitized.proposal_id,),
                 ).fetchone()
-                if existing is not None:
+                if existing is None:
+                    # Brand-new proposals cannot bypass update_proposal_status with pre-approved status
+                    sanitized.status = "proposed"
+                    sanitized.approved_content_hash = ""
+                    sanitized.approved_by = ""
+                    sanitized.approved_at = None
+                else:
                     prev_status = existing["status"]
                     prev_hash = existing["approved_content_hash"] or ""
                     if (
@@ -1615,7 +1982,15 @@ class EvolutionStore:
                 if row is None:
                     raise KeyError(f"Proposal {proposal_id!r} not found.")
                 prop = self._row_to_proposal(row)
-                current_hash = self._proposal_content_hash(prop)
+                audit_rows = conn.execute(
+                    "SELECT reason FROM approval_audit WHERE proposal_id = ? AND reason != ''",
+                    (proposal_id,),
+                ).fetchall()
+                audit_notes = {str(r["reason"]) for r in audit_rows}
+                clean_note = redact_text(note.strip()) if note.strip() else ""
+                if clean_note:
+                    audit_notes.add(clean_note)
+                current_hash = self._proposal_content_hash(prop, audit_notes=audit_notes)
 
                 if expected_content_hash and expected_content_hash != current_hash:
                     raise PermissionError(
@@ -1631,8 +2006,8 @@ class EvolutionStore:
                     prop.approved_content_hash = current_hash
                     prop.approved_by = actor
                     prop.approved_at = utc_now_iso()
-                if note.strip():
-                    prop.required_changes = [*prop.required_changes, redact_text(note.strip())]
+                if clean_note:
+                    prop.required_changes = [*prop.required_changes, clean_note]
 
                 self._upsert_proposal_row(conn, prop)
                 audit = ApprovalAuditRecord(
@@ -2084,7 +2459,7 @@ class EvolutionStore:
         item = self.get_knowledge(item_id)
         if item is None:
             raise KeyError(f"Knowledge item {item_id!r} not found.")
-        if item.status in {KnowledgeStatus.INVALID, KnowledgeStatus.DEPRECATED}:
+        if item.status.value in _RETIRED_OR_BLOCKED_STATUSES:
             raise ValueError(
                 f"Cannot generate skill from {item.status.value} item {item_id!r}."
             )
@@ -2134,7 +2509,7 @@ class EvolutionStore:
             f"- Version: `{item.version}`\n"
             f"- Status: `{item.status.value}`\n"
         )
-        skill_file.write_text(redact_text(content), encoding="utf-8")
+        skill_file.write_text(sanitize_instruction_text(content), encoding="utf-8")
         logger.info("Generated draft skill at %s from item %s", skill_file, item.item_id)
         return skill_file
 
@@ -2193,6 +2568,471 @@ class EvolutionStore:
             stale_verified_ids=stale_verified,
             invalid_references=invalid_refs,
             active_proposals=proposals_count,
+        )
+
+    def migrate_legacy_knowledge_v3(
+        self,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Audit and non-destructively migrate pre-v3 knowledge, failure patterns, and draft skills.
+
+        Classifies every stored KnowledgeItem without deleting rows:
+        - Truncated recovery commands -> QUARANTINED
+        - False post-hoc causal pairs -> QUARANTINED
+        - Ephemeral scratch/session observations -> CANDIDATE (OBSERVATION)
+        - Single-session unverified notes -> CANDIDATE (OBSERVATION)
+        - Duplicate normalized causal pairs -> SUPERSEDED
+        - Contradictory recovery pairs -> CONFLICTED
+        - Stale file-bound items -> STALE
+        - Valid evidenced items -> sanitized UUIDs/PII, dynamic multi-axis confidence, VERIFIED/ACTIVE
+
+        Args:
+            dry_run: When True, returns classification preview without modifying SQLite.
+
+        Returns:
+            Migration report dictionary with counts and categorized item IDs.
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM knowledge_items ORDER BY created_at ASC").fetchall()
+            f_rows = conn.execute("SELECT * FROM failure_patterns").fetchall()
+
+        counts: dict[str, int] = {
+            "valid_retained": 0,
+            "quarantined_truncated": 0,
+            "quarantined_mispaired": 0,
+            "downgraded_ephemeral_or_insufficient": 0,
+            "superseded_duplicate": 0,
+            "marked_stale": 0,
+            "already_retired": 0,
+            "uuid_or_pii_sanitized": 0,
+            "failure_patterns_demoted": 0,
+            "truncated_draft_skills_deprecated": 0,
+        }
+        details: dict[str, list[str]] = {k: [] for k in counts}
+
+        failed_re = re.compile(r"^Failed\s+\(([^)]+)\):\s*(.+)$", re.MULTILINE)
+        err_re = re.compile(r"^Observed Error:\s*(.+)$", re.MULTILINE)
+        rec_re = re.compile(r"^Verified Recovery:\s*(.+)$", re.MULTILINE | re.DOTALL)
+        when_re = re.compile(
+            r"When\s+`([^`]+)`\s+fails\s+with\s+`([^`]+)`,\s+use\s+`([^`]*)`",
+            re.DOTALL,
+        )
+        uuid_re = re.compile(
+            r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+            re.IGNORECASE,
+        )
+
+        seen_norm_sigs: dict[str, str] = {}
+        now = datetime.now(timezone.utc)
+
+        for row in rows:
+            item = self._row_to_knowledge(row)
+            if item.status.value in _RETIRED_OR_BLOCKED_STATUSES:
+                counts["already_retired"] += 1
+                details["already_retired"].append(item.item_id)
+                continue
+
+            raw_blob = f"{item.title}\n{item.summary}\n{item.content}"
+            had_uuid_or_pii = bool(uuid_re.search(raw_blob)) or (
+                sanitize_instruction_text(raw_blob) != raw_blob
+            )
+            if had_uuid_or_pii:
+                counts["uuid_or_pii_sanitized"] += 1
+                details["uuid_or_pii_sanitized"].append(item.item_id)
+
+            if self.is_item_stale(item, now=now):
+                counts["marked_stale"] += 1
+                details["marked_stale"].append(item.item_id)
+                if not dry_run:
+                    item.status = KnowledgeStatus.STALE
+                    self.upsert_knowledge(
+                        item,
+                        change_description="v3.0 migration: marked STALE",
+                        reason="File hash mismatch or expired TTL during v3.0 audit",
+                    )
+                continue
+
+            m_fail = failed_re.search(item.content)
+            m_err = err_re.search(item.content)
+            m_rec = rec_re.search(item.content)
+            m_when = when_re.search(item.summary)
+
+            is_causal_entry = (
+                item.item_id.startswith("know-causal-")
+                or "causal_recovery" in item.tags
+                or item.artifact_kind == ArtifactKind.RECOVERY_RULE
+                or (m_fail is not None and m_rec is not None)
+                or m_when is not None
+            )
+
+            if not is_causal_entry:
+                if item.status in {KnowledgeStatus.RAW, KnowledgeStatus.UNDER_REVIEW, KnowledgeStatus.CANDIDATE} or item.item_id.startswith("know-session-"):
+                    counts["downgraded_ephemeral_or_insufficient"] += 1
+                    details["downgraded_ephemeral_or_insufficient"].append(item.item_id)
+                    if not dry_run:
+                        item.artifact_kind = ArtifactKind.OBSERVATION
+                        item.status = KnowledgeStatus.CANDIDATE
+                        item.verification_score = min(item.verification_score, 0.35)
+                        self.upsert_knowledge(
+                            item,
+                            change_description="v3.0 migration: normalized single-session workflow note to CANDIDATE",
+                            reason="Single-session observation lacks independent causal proof",
+                        )
+                else:
+                    counts["valid_retained"] += 1
+                    details["valid_retained"].append(item.item_id)
+                    if not dry_run and had_uuid_or_pii:
+                        self.upsert_knowledge(
+                            item,
+                            change_description="v3.0 migration: sanitized metadata/UUIDs",
+                            reason="Strip raw session identifiers from display fields",
+                        )
+                continue
+
+            tool_name = (
+                m_fail.group(1).strip()
+                if m_fail
+                else next(
+                    (
+                        t
+                        for t in item.tags
+                        if t in {"run_command", "read_file", "write_file", "edit_file", "invoke_subagent"}
+                    ),
+                    "run_command",
+                )
+            )
+            failed_act = (
+                m_fail.group(2).strip()
+                if m_fail
+                else (m_when.group(1).strip() if m_when else "")
+            )
+            err_symp = (
+                m_err.group(1).strip()
+                if m_err
+                else (m_when.group(2).strip() if m_when else item.title)
+            )
+            full_rec = m_rec.group(1).strip() if m_rec else ""
+            sum_rec = m_when.group(3).strip() if m_when else ""
+            candidate_rec = full_rec or sum_rec
+
+            # Check truncation on BOTH content recovery and summary recovery
+            rec_integrity = inspect_command_integrity(candidate_rec)
+            sum_integrity = inspect_command_integrity(sum_rec) if sum_rec else rec_integrity
+            summary_sliced_content = bool(
+                full_rec and sum_rec and full_rec != sum_rec and len(sum_rec) >= 105
+            )
+            legacy_200_slice = bool(
+                item.source == "transcript_analyzer"
+                and len(full_rec) in {199, 200}
+                and re.search(r"[A-Za-z0-9_\\/-]$", full_rec)
+            )
+
+            # If full_rec in content is itself truncated (>=199 legacy slice or integrity failure), quarantine!
+            if legacy_200_slice or not rec_integrity.is_complete or (not full_rec and not sum_integrity.is_complete):
+                counts["quarantined_truncated"] += 1
+                details["quarantined_truncated"].append(item.item_id)
+                if not dry_run:
+                    item.artifact_kind = ArtifactKind.RECOVERY_RULE
+                    item.status = KnowledgeStatus.QUARANTINED
+                    reasons_list = list(rec_integrity.reasons or sum_integrity.reasons)
+                    if legacy_200_slice and "legacy_200_char_slice" not in reasons_list:
+                        reasons_list.append("legacy_200_char_slice")
+                    reasons_str = ",".join(reasons_list)
+                    item.known_limitations = f"Quarantined in v3.0 audit (truncated command: {reasons_str})"
+                    self.upsert_knowledge(
+                        item,
+                        change_description="v3.0 migration: QUARANTINED truncated recovery rule",
+                        reason=f"Incomplete or truncated recovery instruction ({reasons_str})",
+                    )
+                continue
+
+            # Evaluate genuine causal evidence using v3.0 engine
+            has_tests = "automated tests passing" in item.verification_evidence.lower()
+            assessment = evaluate_causal_link(
+                tool_name=tool_name,
+                failed_action=failed_act,
+                error_symptom=err_symp,
+                recovery_tool_name=tool_name,
+                recovery_action=candidate_rec,
+                step_distance=1,
+                intervening_user_input=False,
+                tests_executed=has_tests,
+                environment_info=item.environment_scope or "windows",
+            )
+
+            if not assessment.is_causal:
+                if assessment.target_status == KnowledgeStatus.CANDIDATE and "ephemeral_session_scratch" in assessment.rejection_reason:
+                    counts["downgraded_ephemeral_or_insufficient"] += 1
+                    details["downgraded_ephemeral_or_insufficient"].append(item.item_id)
+                    if not dry_run:
+                        item.artifact_kind = ArtifactKind.OBSERVATION
+                        item.failure_category = assessment.failure_category.value
+                        item.status = KnowledgeStatus.CANDIDATE
+                        item.confidence = assessment.pattern_confidence
+                        item.verification_score = assessment.verification_score
+                        self.upsert_knowledge(
+                            item,
+                            change_description="v3.0 migration: downgraded ephemeral scratch recovery to CANDIDATE",
+                            reason=assessment.rejection_reason,
+                        )
+                else:
+                    counts["quarantined_mispaired"] += 1
+                    details["quarantined_mispaired"].append(item.item_id)
+                    if not dry_run:
+                        item.artifact_kind = ArtifactKind.OBSERVATION
+                        item.failure_category = assessment.failure_category.value
+                        item.status = KnowledgeStatus.QUARANTINED
+                        item.confidence = min(item.confidence, 0.35)
+                        item.verification_score = 0.15
+                        item.known_limitations = f"Quarantined in v3.0 audit ({assessment.rejection_reason})"
+                        self.upsert_knowledge(
+                            item,
+                            change_description="v3.0 migration: QUARANTINED false post-hoc causal pair",
+                            reason=assessment.rejection_reason,
+                        )
+                continue
+
+            # Deduplicate normalized causal signatures
+            from engine.transcript_analyzer import normalize_causal_pattern  # noqa: PLC0415
+
+            norm_sig = (
+                f"{tool_name}::{normalize_causal_pattern(failed_act)[:120]}::"
+                f"{normalize_causal_pattern(err_symp)[:120]}"
+            )
+            norm_fix = normalize_causal_pattern(candidate_rec)[:160]
+            dedup_key = f"{norm_sig}::{norm_fix}"
+            if dedup_key in seen_norm_sigs:
+                canonical_id = seen_norm_sigs[dedup_key]
+                counts["superseded_duplicate"] += 1
+                details["superseded_duplicate"].append(item.item_id)
+                if not dry_run:
+                    item.status = KnowledgeStatus.SUPERSEDED
+                    item.related_item_ids = sorted(set([*item.related_item_ids, canonical_id]))
+                    self.upsert_knowledge(
+                        item,
+                        change_description=f"v3.0 migration: SUPERSEDED duplicate of {canonical_id}",
+                        reason="Normalized causal signature matches existing verified rule",
+                    )
+                continue
+
+            seen_norm_sigs[dedup_key] = item.item_id
+            counts["valid_retained"] += 1
+            details["valid_retained"].append(item.item_id)
+            if not dry_run:
+                item.artifact_kind = ArtifactKind.RECOVERY_RULE
+                item.failure_category = assessment.failure_category.value
+                item.causal_signature = norm_sig
+                item.confidence = assessment.pattern_confidence
+                item.verification_score = assessment.verification_score
+                item.environment_fit = compute_environment_fit(item.tech_context)
+                # If summary had sliced [:110] off an untruncated content recovery (<198 chars), restore exact recorded full_rec without guessing
+                if summary_sliced_content and full_rec and len(full_rec) < 198:
+                    item.summary = (
+                        f"When `{failed_act}` fails with `{err_symp}`, use `{full_rec}`."
+                    )
+                if item.helpful_count > 0 and item.ineffective_count == 0:
+                    item.status = KnowledgeStatus.ACTIVE
+                else:
+                    item.status = assessment.target_status
+                self.upsert_knowledge(
+                    item,
+                    change_description="v3.0 migration: validated causal recovery rule",
+                    reason="; ".join(assessment.evidence_reasons),
+                )
+
+        # Audit failure_patterns for generic non-diagnostic symptoms (e.g. `Command exited with code 1 -> uvicorn`)
+        generic_exit_re = re.compile(r"^(?:Command exited with code \d+\.?|Exit \d+:\s*)$", re.IGNORECASE)
+        demoted_fids: list[str] = []
+        for f_row in f_rows:
+            fid = str(f_row["failure_id"])
+            symp = str(f_row["symptoms"] or "").strip()
+            res = str(f_row["resolution"] or "").strip()
+            cert = str(f_row["certainty"] or "")
+            res_cmd = re.sub(r"^Use\s+[A-Za-z0-9_]+:\s*", "", res).strip()
+            bad_res = bool(res_cmd) and not inspect_command_integrity(res_cmd).is_complete
+            derived_kid = next(
+                (kid for kid in [*details["quarantined_truncated"], *details["quarantined_mispaired"]] if fid == f"fail-{kid[-8:]}"),
+                None,
+            )
+            if cert != CauseCertainty.UNVERIFIED.value and (
+                generic_exit_re.match(symp) or bad_res or derived_kid is not None
+            ):
+                demoted_fids.append(fid)
+
+        counts["failure_patterns_demoted"] = len(demoted_fids)
+        details["failure_patterns_demoted"] = demoted_fids
+        if not dry_run and demoted_fids:
+            with closing(self._connect()) as conn, conn:
+                conn.executemany(
+                    "UPDATE failure_patterns SET certainty = ?, resolution = '' WHERE failure_id = ?",
+                    [(CauseCertainty.UNVERIFIED.value, fid) for fid in demoted_fids],
+                )
+
+        # Audit draft skills in skill_registry for truncated procedure steps (`use Ge`, `use $b`, `use py`)
+        for spec in self.list_skill_specs():
+            if spec.status in {SkillLifecycleStatus.DEPRECATED, SkillLifecycleStatus.ROLLED_BACK}:
+                continue
+            has_trunc_step = False
+            for step_txt in spec.procedure:
+                m_u = re.search(r"\buse\s+`?([^`]+?)`?\.?\s*$", step_txt)
+                if m_u and not inspect_command_integrity(m_u.group(1)).is_complete:
+                    has_trunc_step = True
+                    break
+            if has_trunc_step:
+                counts["truncated_draft_skills_deprecated"] += 1
+                details["truncated_draft_skills_deprecated"].append(spec.skill_id)
+                if not dry_run:
+                    spec.status = SkillLifecycleStatus.DEPRECATED
+                    spec.changelog = [
+                        *spec.changelog,
+                        "v3.0 migration: Deprecated draft skill containing truncated recovery commands",
+                    ]
+                    updated_sk = self.save_skill_spec(
+                        spec,
+                        change_reason="v3.0 audit quarantined truncated procedure commands",
+                    )
+                    if updated_sk.skill_path and Path(updated_sk.skill_path).exists():
+                        from engine.skill_factory import render_skill_markdown  # noqa: PLC0415
+
+                        Path(updated_sk.skill_path).write_text(
+                            render_skill_markdown(updated_sk),
+                            encoding="utf-8",
+                        )
+
+        conflicts_marked: list[tuple[str, str]] = []
+        if not dry_run:
+            conflicts_marked = self.detect_and_mark_conflicts()
+
+        return {
+            "dry_run": dry_run,
+            "total_inspected": len(rows),
+            "counts": counts,
+            "conflicts_marked": conflicts_marked,
+            "sample_ids": {k: v[:10] for k, v in details.items() if v},
+        }
+
+    def get_learning_effectiveness_report(self) -> LearningEffectivenessReport:
+        """Compute Section 3.9 Causal Learning quality, false-positive, and reuse metrics."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM knowledge_items").fetchall()
+            f_rows = conn.execute(
+                "SELECT occurrence_count, certainty, resolution FROM failure_patterns"
+            ).fetchall()
+
+        items = [self._row_to_knowledge(r) for r in rows]
+        total = len(items)
+        if total == 0:
+            return LearningEffectivenessReport()
+
+        active = sum(1 for i in items if i.status == KnowledgeStatus.ACTIVE)
+        verified = sum(1 for i in items if i.status == KnowledgeStatus.VERIFIED)
+        cand_val = sum(
+            1
+            for i in items
+            if i.status
+            in {
+                KnowledgeStatus.CANDIDATE,
+                KnowledgeStatus.VALIDATED,
+                KnowledgeStatus.NORMALIZED,
+                KnowledgeStatus.COLLECTED,
+                KnowledgeStatus.UNDER_REVIEW,
+                KnowledgeStatus.RAW,
+            }
+        )
+        quar_rej = sum(
+            1
+            for i in items
+            if i.status
+            in {KnowledgeStatus.QUARANTINED, KnowledgeStatus.REJECTED, KnowledgeStatus.INVALID}
+        )
+        revoked = sum(1 for i in items if i.status == KnowledgeStatus.REVOKED)
+        stale = sum(
+            1 for i in items if i.status in {KnowledgeStatus.STALE, KnowledgeStatus.DEPRECATED}
+        )
+        conflicted = sum(1 for i in items if i.status == KnowledgeStatus.CONFLICTED)
+        superseded = sum(1 for i in items if i.status == KnowledgeStatus.SUPERSEDED)
+
+        helpful_total = sum(i.helpful_count for i in items)
+        ineff_total = sum(i.ineffective_count for i in items)
+        outcomes_total = helpful_total + ineff_total
+        rec_success_rate = (
+            round(helpful_total / outcomes_total, 4) if outcomes_total > 0 else None
+        )
+
+        auto_captured = [i for i in items if i.source == "transcript_analyzer"]
+        auto_bad = sum(
+            1
+            for i in auto_captured
+            if i.status
+            in {
+                KnowledgeStatus.QUARANTINED,
+                KnowledgeStatus.REJECTED,
+                KnowledgeStatus.REVOKED,
+                KnowledgeStatus.INVALID,
+                KnowledgeStatus.CONFLICTED,
+            }
+        )
+        fp_rate = round(auto_bad / len(auto_captured), 4) if auto_captured else 0.0
+
+        trusted_pool = [i for i in items if i.status in {KnowledgeStatus.ACTIVE, KnowledgeStatus.VERIFIED}]
+        reused_trusted = sum(1 for i in trusted_pool if i.usage_count > 0)
+        reuse_rate = round(reused_trusted / len(trusted_pool), 4) if trusted_pool else 0.0
+
+        by_hash: dict[str, int] = {}
+        for i in items:
+            if i.status.value not in _RETIRED_OR_BLOCKED_STATUSES:
+                by_hash[i.content_hash] = by_hash.get(i.content_hash, 0) + 1
+        dup_extra = sum(cnt - 1 for cnt in by_hash.values() if cnt > 1) + superseded
+        dup_rate = round(dup_extra / total, 4)
+
+        avg_ctx_bytes = (
+            int(
+                round(
+                    sum(len(f"{i.title}: {i.summary}".encode("utf-8")) for i in trusted_pool[:3])
+                )
+            )
+            if trusted_pool
+            else 0
+        )
+
+        repeated_after_learn = sum(
+            1
+            for fr in f_rows
+            if int(fr["occurrence_count"] or 1) > 1
+            and str(fr["certainty"] or "") == CauseCertainty.CONFIRMED.value
+            and str(fr["resolution"] or "").strip()
+        )
+        recovery_rules = [
+            i
+            for i in trusted_pool
+            if i.artifact_kind == ArtifactKind.RECOVERY_RULE or "causal_recovery" in i.tags
+        ]
+        test_backed = sum(
+            1
+            for i in recovery_rules
+            if "test" in i.verification_evidence.lower() or i.verification_score >= 0.80
+        )
+        test_ratio = round(test_backed / len(recovery_rules), 4) if recovery_rules else 0.0
+
+        return LearningEffectivenessReport(
+            total_knowledge_items=total,
+            active_items=active,
+            verified_items=verified,
+            candidate_or_validated_items=cand_val,
+            quarantined_or_rejected_items=quar_rej,
+            revoked_items=revoked,
+            stale_items=stale,
+            conflicted_items=conflicted,
+            recovery_success_rate=rec_success_rate,
+            false_positive_learning_rate=fp_rate,
+            knowledge_reuse_rate=reuse_rate,
+            knowledge_rejection_rate=round((quar_rej + revoked) / total, 4),
+            stale_knowledge_rate=round(stale / total, 4),
+            duplicate_knowledge_rate=dup_rate,
+            context_token_overhead_avg_bytes=avg_ctx_bytes,
+            misapplied_recovery_count=ineff_total,
+            repeated_error_after_learning_count=repeated_after_learn,
+            test_verified_recovery_ratio=test_ratio,
         )
 
     # ------------------------------------------------------------------
