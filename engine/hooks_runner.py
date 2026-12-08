@@ -438,20 +438,21 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps({"decision": "allow"} if args.event == "pre-tool-use" else {}))
         return 0
 
-    # Zero-Pydantic stdlib fast path for high-frequency hook events
-    try:
-        fast_result: dict[str, Any] | None = None
-        if args.event == "pre-invocation":
-            fast_result = try_pre_invocation_fast(payload, args.store_dir)
-        elif args.event == "pre-tool-use":
-            fast_result = try_pre_tool_use_fast(payload, args.store_dir)
-        elif args.event == "post-tool-use":
-            fast_result = try_post_tool_use_fast(payload, args.store_dir)
-        if fast_result is not None:
-            sys.stdout.write(json.dumps(fast_result))
-            return 0
-    except (OSError, ValueError, KeyError) as exc:
-        logger.warning("Fast hook path fallback for %s: %s", args.event, exc)
+    # Zero-Pydantic stdlib fast path for high-frequency hook events (skip if already evaluated above)
+    if fast_parsed is None:
+        try:
+            fast_result: dict[str, Any] | None = None
+            if args.event == "pre-invocation":
+                fast_result = try_pre_invocation_fast(payload, args.store_dir)
+            elif args.event == "pre-tool-use":
+                fast_result = try_pre_tool_use_fast(payload, args.store_dir)
+            elif args.event == "post-tool-use":
+                fast_result = try_post_tool_use_fast(payload, args.store_dir)
+            if fast_result is not None:
+                sys.stdout.write(json.dumps(fast_result))
+                return 0
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("Fast hook path fallback for %s: %s", args.event, exc)
 
     # Lazy-enable site-packages when launched with `python -S` and falling back to Pydantic
     if "site" not in sys.modules:
@@ -461,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from pydantic import ValidationError
     import sqlite3  # noqa: PLC0415
-    from engine.models import HookInput
+    from engine._models._core import HookInput
     from engine.store import EvolutionStore
 
     try:

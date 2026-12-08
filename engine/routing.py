@@ -1,9 +1,28 @@
 """Capability-aware Agent Intelligence Routing and bounded Context Selection."""
 
+from __future__ import annotations
+
 from pathlib import Path
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from engine._models._primitives import (
+    CauseCertainty,
+    CoordinationPattern,
+    EngineeringLevel,
+    ExecutionPath,
+    IntakeClarityStatus,
+    KnowledgeStatus,
+    ModelTier,
+    TaskComplexity,
+)
+from engine._models._core import (
+    AdaptiveRoutePlan,
+    AgentAssignment,
+    ContextPack,
+    IntakeClarityAssessment,
+    RoutingDecision,
+)
 from engine.causal_learning import (
     compute_environment_fit,
     extract_embedded_recovery_command,
@@ -11,27 +30,16 @@ from engine.causal_learning import (
     is_workspace_compatible,
     sanitize_instruction_text,
 )
-from engine.models import (
-    AdaptiveRoutePlan,
-    AgentAssignment,
-    CauseCertainty,
-    ContextPack,
-    CoordinationPattern,
-    EngineeringLevel,
-    ExecutionPath,
-    HandoffEfficiencyReport,
-    ImprovementProposal,
-    IntakeClarityAssessment,
-    IntakeClarityStatus,
-    KnowledgeItem,
-    KnowledgeStatus,
-    ModelTier,
-    RoutingDecision,
-    ScopedContextBundle,
-    TaskComplexity,
-)
 from engine.redactor import redact_text
 from engine.store import EvolutionStore, _file_sha256
+
+if TYPE_CHECKING:
+    from engine.models import (
+        HandoffEfficiencyReport,
+        ImprovementProposal,
+        KnowledgeItem,
+        ScopedContextBundle,
+    )
 
 _FAST_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:what|why|how|who|when|where|which|explain|define|describe|mô\s*tả|giải\s*thích|cho\s*hỏi|tại\s*sao|làm\s*sao|là\s*gì)\b", re.IGNORECASE),
@@ -576,7 +584,6 @@ def plan_adaptive_execution(
     domain = classify_domain(text)
     risk_level, requires_approval = assess_risk(text)
     tier = classify_complexity(text)
-    matched_skills = _matching_skills_for_domain(domain, store)
 
     if is_fast_path_question(text):
         return AdaptiveRoutePlan(
@@ -594,6 +601,8 @@ def plan_adaptive_execution(
             rationale="Fast Path: direct answer or Tier 0 local check requires 0 subagents and 0 orchestration.",
             cost_benefit_note="Avoids ~34K cold-start subagent overhead.",
         )
+
+    matched_skills = _matching_skills_for_domain(domain, store)
 
     matched_domains = sum(1 for _, pat in _DOMAIN_PATTERNS if pat.search(text))
     # Do not over-orchestrate purely from file count when work stays in one specialty at TIER_1
@@ -660,6 +669,8 @@ def build_scoped_handoff(
     max_bytes: int = 2400,
 ) -> ScopedContextBundle:
     """Construct a minimal role-scoped handoff bundle without broadcasting full history."""
+    from engine.models import ScopedContextBundle  # noqa: PLC0415
+
     clean_task = redact_text(task_context.strip())
     clean_shared = redact_text(shared_context.strip())
     clean_agent = redact_text(agent_context.strip())
@@ -724,6 +735,8 @@ def measure_handoff_efficiency(
     key_terms: list[str] | None = None,
 ) -> HandoffEfficiencyReport:
     """Measure byte reduction and critical-fact retention of a scoped handoff bundle."""
+    from engine.models import HandoffEfficiencyReport  # noqa: PLC0415
+
     orig_bytes = len(redact_text(original_text).encode("utf-8"))
     handoff_bytes = bundle.total_bytes
     ratio = round(handoff_bytes / orig_bytes, 4) if orig_bytes > 0 else 1.0
@@ -746,6 +759,8 @@ def evaluate_routing_feedback(
     min_recurring_inefficiencies: int = 2,
 ) -> dict[str, Any]:
     """Analyze completed ledger entries for recurring over-orchestration without single-run knee-jerks."""
+    from engine.models import ImprovementProposal  # noqa: PLC0415
+
     entries = store.list_cost_entries()
     inefficient_ids: list[str] = []
     for e in entries:

@@ -1,17 +1,21 @@
 """Evidence-based Causal Learning Engine v3.0: failure classification, truncation checks, and scoring."""
 
+from __future__ import annotations
+
 from pathlib import Path
 import platform
 import re
+from typing import TYPE_CHECKING
 
-from engine.models import (
+from engine._models._primitives import (
     ArtifactKind,
-    CausalLinkAssessment,
-    CommandIntegrityResult,
     FailureCategory,
     KnowledgeStatus,
 )
 from engine.redactor import redact_text
+
+if TYPE_CHECKING:
+    from engine.models import CausalLinkAssessment, CommandIntegrityResult
 
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -244,6 +248,8 @@ def inspect_command_integrity(command_text: str) -> CommandIntegrityResult:
         CommandIntegrityResult with completeness boolean and concrete failure reasons.
     """
     stripped = command_text.strip()
+    from engine.models import CommandIntegrityResult  # noqa: PLC0415
+
     has_uuid = bool(_UUID_RE.search(stripped))
     has_scratch = bool(_EPHEMERAL_SCRATCH_RE.search(stripped))
 
@@ -579,6 +585,8 @@ def evaluate_causal_link(
         CausalLinkAssessment with decision, lifecycle status, multi-axis scores, and rationale.
     """
     category = classify_failure_category(tool_name, failed_action, error_symptom)
+    from engine.models import CausalLinkAssessment, CommandIntegrityResult  # noqa: PLC0415
+
     env_fit = compute_environment_fit([environment_info])
 
     if intervening_user_input:
