@@ -12,6 +12,7 @@ import uuid
 
 from engine._models._core import BudgetConfig, HookInput, SessionState
 from engine._models._primitives import (
+    LeaseMode,
     ModelTier,
     RuntimeTaskStatus,
     TaskComplexity,
@@ -22,6 +23,7 @@ from engine.guards_core import (
     PROTECTED_DELEGATION_PROMPT_RE as _PROTECTED_DELEGATION_PROMPT_RE,
     check_safety_gates as _shared_check_safety_gates,
     classify_cli_error,
+    has_subagents_active_flag,
 )
 from engine.redactor import redact_text
 from engine.routing import route_agent_task
@@ -124,6 +126,7 @@ def reconcile_running_subagent_tasks(
         if f"sender={child_id}" in tail or f'"sender":"{child_id}"' in tail or f'"sender": "{child_id}"' in tail:
             task.status = RuntimeTaskStatus.COMPLETED
             store.save_runtime_task(task)
+            store.release_session_leases(task.child_conversation_id or task.instance_id)
             completed_count += 1
             for key in list(state.subagent_owned_paths.keys()):
                 if key.lower() == child_id:
@@ -131,6 +134,8 @@ def reconcile_running_subagent_tasks(
                     state_changed = True
     if state_changed:
         store.save_session_state(state)
+    if completed_count > 0:
+        store.sync_subagents_active_flag()
     return completed_count
 
 
@@ -392,6 +397,33 @@ class UsageGovernor:
 
         if tool_name in {"write_file", "edit_file"}:
             edited_path = str(args.get("Path", "")).strip()
+            if edited_path and (
+                has_subagents_active_flag(self.store.root_dir)
+                or bool(state.parent_conversation_id)
+                or bool(state.active_subagents)
+            ):
+                parent_cid = state.parent_conversation_id or state.conversation_id
+                actor_role = "subagent" if state.parent_conversation_id else "main-coordinator"
+                lease_out = self.store.acquire_resource_lease(
+                    resource_path=edited_path,
+                    conversation_id=state.conversation_id,
+                    parent_conversation_id=parent_cid,
+                    agent_role=actor_role,
+                    lease_mode=LeaseMode.WRITE,
+                    workspace_paths=hook_input.workspacePaths,
+                )
+                if not lease_out.granted:
+                    holder_id = (
+                        lease_out.conflict.holder_conversation_id
+                        if lease_out.conflict is not None
+                        else ""
+                    )
+                    self.store.enqueue_learning_event(
+                        conversation_id=state.conversation_id,
+                        event_type="resource_lease_conflict",
+                        payload={"path": edited_path, "holder": holder_id},
+                    )
+                    return {"decision": "deny", "reason": lease_out.reason}
             if edited_path and state.seen_file_reads:
                 filtered = {
                     k: v
@@ -503,15 +535,32 @@ class UsageGovernor:
                     if not child_state.parent_conversation_id:
                         child_state.parent_conversation_id = state.conversation_id
                         self.store.save_session_state(child_state)
+                    if owned and ws_mode == "inherit":
+                        for owned_path in owned:
+                            self.store.acquire_resource_lease(
+                                resource_path=owned_path,
+                                conversation_id=child_cid,
+                                parent_conversation_id=state.conversation_id,
+                                agent_role=role or "subagent",
+                                lease_mode=LeaseMode.WRITE,
+                                workspace_paths=hook_input.workspacePaths,
+                            )
+                self.store.sync_subagents_active_flag()
             elif tool_name == "manage_subagents":
                 action = str(args.get("Action", "")).strip().lower()
                 if action == "kill_all":
                     state.active_subagents.clear()
                     state.subagent_owned_paths.clear()
+                    for cid_val in list(state.child_conversation_ids):
+                        self.store.release_session_leases(cid_val)
                     for rtask in self.store.list_runtime_tasks(state.conversation_id):
                         if rtask.status == RuntimeTaskStatus.RUNNING:
+                            self.store.release_session_leases(
+                                rtask.child_conversation_id or rtask.instance_id
+                            )
                             rtask.status = RuntimeTaskStatus.CANCELED
                             self.store.save_runtime_task(rtask)
+                    self.store.sync_subagents_active_flag()
                 elif action == "kill":
                     raw_ids = args.get("ConversationIds")
                     kill_ids = {str(x).strip() for x in raw_ids} if isinstance(raw_ids, list) else set()
@@ -521,6 +570,7 @@ class UsageGovernor:
                         }
                         for kid in kill_ids:
                             state.subagent_owned_paths.pop(kid, None)
+                            self.store.release_session_leases(kid)
                         for rtask in self.store.list_runtime_tasks(state.conversation_id):
                             if (
                                 rtask.status == RuntimeTaskStatus.RUNNING
@@ -528,6 +578,7 @@ class UsageGovernor:
                             ):
                                 rtask.status = RuntimeTaskStatus.CANCELED
                                 self.store.save_runtime_task(rtask)
+                        self.store.sync_subagents_active_flag()
 
         self.store.save_session_state(state)
         return {}

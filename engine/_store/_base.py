@@ -470,6 +470,37 @@ class _StoreConnectionBase:
                     created_at TEXT NOT NULL,
                     UNIQUE (blueprint_id, version)
                 );
+
+                CREATE TABLE IF NOT EXISTS resource_leases (
+                    lease_id TEXT PRIMARY KEY,
+                    resource_path TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    agent_role TEXT NOT NULL DEFAULT '',
+                    lease_mode TEXT NOT NULL DEFAULT 'WRITE',
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    ttl_seconds INTEGER NOT NULL DEFAULT 900,
+                    acquired_at TEXT NOT NULL,
+                    released_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_resource_leases_active
+                    ON resource_leases (resource_path, status);
+                CREATE INDEX IF NOT EXISTS idx_resource_leases_conv
+                    ON resource_leases (conversation_id, status);
+
+                CREATE TABLE IF NOT EXISTS resource_conflicts (
+                    conflict_id TEXT PRIMARY KEY,
+                    resource_path TEXT NOT NULL,
+                    holder_conversation_id TEXT NOT NULL,
+                    requester_conversation_id TEXT NOT NULL,
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    resolution_action TEXT NOT NULL DEFAULT 'deny_serialize',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_resource_conflicts_parent
+                    ON resource_conflicts (parent_conversation_id, created_at);
                 """
             )
             self._ensure_columns(
@@ -608,6 +639,10 @@ class _StoreConnectionBase:
                 "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
                 (6, "Evolution 3.0 causal learning lifecycle, artifact kinds, truncation quarantine, and multi-axis scores", now),
             )
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (7, "Evolution 3.2 dynamic subagent resource leases and write-conflict audit", now),
+            )
             conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
     def rollback_schema_to_v1(self) -> int:
@@ -626,6 +661,8 @@ class _StoreConnectionBase:
             "cost_ledger",
             "approval_audit",
             "rollback_audit",
+            "resource_leases",
+            "resource_conflicts",
             "schema_migrations",
         )
         with closing(self._connect()) as conn, conn:

@@ -593,8 +593,8 @@ def test_13_legacy_audit_migration_quarantines_noise_preserves_valid_and_support
     tmp_path: Path,
 ) -> None:
     """10.1.13: 267+ legacy DB migration quarantines truncated/mispaired items without deleting rows and supports rollback."""
-    assert CURRENT_SCHEMA_VERSION == 6
-    assert v3_store.get_schema_version() == 6
+    assert CURRENT_SCHEMA_VERSION >= 6
+    assert v3_store.get_schema_version() == CURRENT_SCHEMA_VERSION
 
     # Bypass v3 upsert auto-quarantine via raw SQL to simulate pre-v3 SQLite rows in evolution.db
     with v3_store._connect() as conn, conn:

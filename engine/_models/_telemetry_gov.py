@@ -19,6 +19,8 @@ from engine._models._primitives import (
     IntakeClarityStatus,
     KnowledgeCategory,
     KnowledgeStatus,
+    LeaseMode,
+    LeaseStatus,
     ModelTier,
     RuntimeTaskStatus,
     SkillLifecycleStatus,
@@ -363,4 +365,47 @@ class HandoffEfficiencyReport(BaseModel):
     key_terms_total: int = Field(ge=0)
     key_terms_retained: int = Field(ge=0)
     retained_ratio: float = Field(ge=0.0, le=1.0)
+
+
+class ResourceLease(BaseModel):
+    """Dynamic file or resource lock acquired atomically by an active conversation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lease_id: str
+    resource_path: str
+    conversation_id: str
+    parent_conversation_id: str = ""
+    agent_role: str = ""
+    lease_mode: LeaseMode = LeaseMode.WRITE
+    status: LeaseStatus = LeaseStatus.ACTIVE
+    ttl_seconds: int = Field(default=900, ge=1)
+    acquired_at: str = Field(default_factory=utc_now_iso)
+    released_at: str | None = None
+
+
+class ResourceConflict(BaseModel):
+    """Audit record created whenever concurrent subagents contend for a locked resource."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conflict_id: str
+    resource_path: str
+    holder_conversation_id: str
+    requester_conversation_id: str
+    parent_conversation_id: str = ""
+    resolution_action: str = "deny_serialize"
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class LeaseAcquisitionOutcome(BaseModel):
+    """Result returned by EvolutionStore.acquire_resource_lease."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    granted: bool
+    lease: ResourceLease | None = None
+    conflict: ResourceConflict | None = None
+    reason: str = ""
+
 

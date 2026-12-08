@@ -220,3 +220,19 @@ class IntakeClarityStatus(str, Enum):
     AMBIGUOUS_NEEDS_CLARIFICATION = "ambiguous_needs_clarification"
     RISKY_ASSUMPTION_NEEDS_CHALLENGE = "risky_assumption_needs_challenge"
 
+
+class LeaseMode(str, Enum):
+    """Access lock mode for dynamic file/resource leases across parallel subagents."""
+
+    READ = "READ"
+    WRITE = "WRITE"
+
+
+class LeaseStatus(str, Enum):
+    """Lifecycle states for dynamic subagent resource leases."""
+
+    ACTIVE = "ACTIVE"
+    RELEASED = "RELEASED"
+    EXPIRED = "EXPIRED"
+
+

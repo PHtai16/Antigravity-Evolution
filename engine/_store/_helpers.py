@@ -14,7 +14,7 @@ from engine._models._primitives import CauseCertainty, KnowledgeStatus
 logger = logging.getLogger(__name__)
 
 DEFAULT_STORE_DIR = Path.home() / ".gemini" / "antigravity" / "evolution-store"
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 
 _STATUS_RANK: dict[str, int] = {
     KnowledgeStatus.ACTIVE.value: 4,

@@ -30,16 +30,15 @@ def test_store_and_models_public_api_parity_and_lazy_loading(tmp_path: Path) -> 
     }
     assert required_store_exports.issubset(set(dir(store)))
 
-    # Lazy PEP 562 access on engine.models and engine.governor
     assert models.KnowledgeItem.__name__ == "KnowledgeItem"
     assert models.KnowledgeVersion.__name__ == "KnowledgeVersion"
     assert models.CostLedgerEntry.__name__ == "CostLedgerEntry"
     assert governor.ManagedCLIRunner.__name__ == "ManagedCLIRunner"
 
     with pytest.raises(AttributeError):
-        _ = models.NonExistentModelXYZ  # type: ignore[attr-defined]
+        _ = getattr(models, "NonExistentModelXYZ")
     with pytest.raises(AttributeError):
-        _ = governor.NonExistentRunnerXYZ  # type: ignore[attr-defined]
+        _ = getattr(governor, "NonExistentRunnerXYZ")
 
 
 def test_fresh_subprocess_evolution_store_defers_pydantic_migrations_and_cli_runner(
@@ -69,7 +68,7 @@ def test_fresh_subprocess_evolution_store_defers_pydantic_migrations_and_cli_run
 
     result = json.loads(proc.stdout.strip())
     assert result == {
-        "schema": 6,
+        "schema": store.CURRENT_SCHEMA_VERSION,
         "pydantic": False,
         "migrations_legacy": False,
         "cli_runner": False,
@@ -141,11 +140,10 @@ def test_transaction_boundary_and_lazy_migrations_intact(tmp_path: Path) -> None
     st.upsert_knowledge(item)
     assert st.get_knowledge("know-phase1-tx") is not None
 
-    # Verify failed raw transaction inside _connect() rolls back cleanly without corrupting WAL
     with pytest.raises(sqlite3.IntegrityError):
         with st._connect() as conn:
             conn.execute("INSERT INTO schema_migrations (version, description, applied_at) VALUES (6, 'dup', 'now')")
 
-    assert st.get_schema_version() == 6
+    assert st.get_schema_version() == store.CURRENT_SCHEMA_VERSION
     mig_preview = st.optimize_knowledge_and_failures_v3_1(dry_run=True)
     assert mig_preview["dry_run"] is True

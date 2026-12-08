@@ -309,6 +309,11 @@ def has_guard_flag(store_dir: Path | None, cid: str, suffix: str) -> bool:
     return os.path.exists(_flag_path(store_dir, cid, suffix))
 
 
+def has_subagents_active_flag(store_dir: Path | None) -> bool:
+    """Return True when active subagents or dynamic file leases require governor lock checks."""
+    return os.path.exists(_guard_flags_dir(store_dir) / "subagents_active.flag")
+
+
 def compute_prompt_fingerprint(prompt_text: str) -> str:
     """Compute a compact 16-char SHA-256 fingerprint for a user prompt string.
 
@@ -454,6 +459,8 @@ def try_pre_tool_use_fast(payload: dict[str, Any], store_dir: Path | None) -> di
         return safety
 
     if tool_name in {"write_file", "edit_file"}:
+        if has_subagents_active_flag(store_dir):
+            return None
         edited_path = str(args.get("Path", "")).strip()
         if not edited_path or not has_guard_flag(store_dir, cid, "reads"):
             return {"decision": "allow"}

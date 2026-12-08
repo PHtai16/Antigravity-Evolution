@@ -12,6 +12,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
 from engine.guards_core import (  # noqa: E402
     compute_prompt_fingerprint,
     detect_untrusted_override,
+    has_subagents_active_flag,
     pop_last_error_flag,
     read_prompt_fingerprint,
     try_post_tool_use_fast,
@@ -114,9 +115,14 @@ def _inject_verified_context_for_query(
         if active_pairs:
             roles = ", ".join(f"{r}({t})" for r, t in active_pairs)
             bp_note = f" blueprint={plan.reuse_blueprint_id}" if plan.reuse_blueprint_id else ""
+            shard_note = (
+                " sharding=Workspace:share|disjoint_leases"
+                if any(r == "software-developer" for r, _ in active_pairs)
+                else ""
+            )
             route_hint = (
                 f"[Evolution 3.2 Router] path=multi_agent pattern={plan.coordination_pattern.value}"
-                f"{bp_note} roles=[{roles}]"
+                f"{bp_note}{shard_note} roles=[{roles}]"
             )
             current_bytes = len("\n".join(msg_parts).encode("utf-8"))
             if current_bytes + len(route_hint.encode("utf-8")) + 1 <= 1650:
@@ -397,6 +403,24 @@ def handle_stop(hook_input: Any, store: Any) -> dict[str, Any]:
         store.mark_events_processed([ev.event_id for ev in unprocessed if ev.conversation_id == cid])
     auto_crystallize_skill_drafts(store)
     _maybe_run_periodic_stop_maintenance(store)
+
+    if hook_input.conversationId and has_subagents_active_flag(store.root_dir):
+        from engine._models._primitives import RuntimeTaskStatus
+
+        if hook_input.fullyIdle or (state is not None and bool(state.parent_conversation_id)):
+            store.release_session_leases(hook_input.conversationId)
+        if state is not None and state.parent_conversation_id and hook_input.fullyIdle:
+            for p_task in store.list_runtime_tasks(state.parent_conversation_id):
+                if (
+                    p_task.status == RuntimeTaskStatus.RUNNING
+                    and (
+                        p_task.child_conversation_id == hook_input.conversationId
+                        or p_task.instance_id == hook_input.conversationId
+                    )
+                ):
+                    p_task.status = RuntimeTaskStatus.COMPLETED
+                    store.save_runtime_task(p_task)
+            store.sync_subagents_active_flag()
 
     if (
         not hook_input.continuationActive
