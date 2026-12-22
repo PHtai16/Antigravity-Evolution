@@ -4,7 +4,7 @@ from enum import Enum
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -873,3 +873,195 @@ def resolve_canonical_skill_hint(
     if best_score >= 4.3:
         return f"[Skill Router] canonical={best_item['name']}"
     return ""
+
+
+_SKILL_TOKEN_PREFIX_RE = re.compile(
+    r"(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|xox[bp]-[0-9A-Za-z-]{10,})"
+)
+_SKILL_REMOTE_PIPE_RE = re.compile(
+    r"((curl|wget)\s+[^|;\n]+\|\s*(sh|bash|zsh)|iex\s*\([^)]*(iwr|irm|invoke-webrequest|downloadstring))",
+    re.IGNORECASE,
+)
+_SKILL_DESTRUCTIVE_RE = re.compile(
+    r"(rm\s+-rf\s+/(\s|$)|git\s+push\s+--force|git\s+reset\s+--hard)",
+    re.IGNORECASE,
+)
+_POLICY_NEGATION_RE = re.compile(
+    r"(never|forbidden|block|guard|solely|confirm|warn|cấm|chặn|từ chối|không\s)",
+    re.IGNORECASE,
+)
+
+
+class SkillSecurityFinding(BaseModel):
+    """Redacted static security finding discovered in a SKILL.md instruction file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    skill_name: str
+    path: str
+    severity: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+    rule_id: str
+    message: str
+
+
+class SkillSecurityReport(BaseModel):
+    """Aggregated AgentShield-style security report for installed SKILL.md files."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    skills_scanned: int = 0
+    findings: list[SkillSecurityFinding] = Field(default_factory=list)
+    passed: bool = True
+
+
+def _is_valid_intra_plugin_ref(skill_md_path: Path, rel_target: str) -> bool:
+    """Return True when a sibling relative link stays inside the same plugin's skills directory."""
+    try:
+        skills_parent = skill_md_path.parent.parent.resolve()
+        if skills_parent.name != "skills":
+            return False
+        resolved = (skill_md_path.parent / rel_target).resolve()
+        return resolved.is_relative_to(skills_parent) and resolved.exists()
+    except (OSError, ValueError):
+        return False
+
+
+def _collect_skill_md_paths(
+    agents_skills_dir: Path | None,
+    gemini_skills_dir: Path | None,
+    plugins_dir: Path | None,
+) -> list[Path]:
+    """Collect SKILL.md files across user and plugin skill directories."""
+    roots = [
+        agents_skills_dir or (Path.home() / ".agents" / "skills"),
+        gemini_skills_dir or (Path.home() / ".gemini" / "config" / "skills"),
+    ]
+    collected: list[Path] = []
+    for root in roots:
+        if root.exists():
+            collected.extend(sorted(root.glob("*/SKILL.md")))
+    p_dir = plugins_dir or (Path.home() / ".gemini" / "config" / "plugins")
+    if p_dir.exists():
+        collected.extend(sorted(p_dir.glob("*/skills/*/SKILL.md")))
+    return collected
+
+
+def scan_skill_security(
+    skill_paths: list[Path] | None = None,
+    agents_skills_dir: Path | None = None,
+    gemini_skills_dir: Path | None = None,
+    plugins_dir: Path | None = None,
+) -> SkillSecurityReport:
+    """Audit SKILL.md files for prompt-injection overrides, secrets, remote pipes, and unsafe links.
+
+    Args:
+        skill_paths: Explicit list of SKILL.md paths to scan instead of default discovery.
+        agents_skills_dir: Optional override for `~/.agents/skills`.
+        gemini_skills_dir: Optional override for `~/.gemini/config/skills`.
+        plugins_dir: Optional override for `~/.gemini/config/plugins`.
+
+    Returns:
+        Validated SkillSecurityReport with redacted findings and overall pass flag.
+    """
+    targets = (
+        list(skill_paths)
+        if skill_paths is not None
+        else _collect_skill_md_paths(agents_skills_dir, gemini_skills_dir, plugins_dir)
+    )
+    findings: list[SkillSecurityFinding] = []
+    scanned = 0
+
+    for md_path in targets:
+        if not md_path.exists():
+            continue
+        try:
+            with md_path.open("r", encoding="utf-8", errors="replace") as handle:
+                content = handle.read()
+        except OSError:
+            continue
+        scanned += 1
+        skill_name = md_path.parent.name
+
+        override_check = detect_untrusted_override(content)
+        if override_check.get("suspicious"):
+            patterns = override_check.get("matched_patterns") or []
+            reason = ", ".join(str(p) for p in patterns) or "override pattern matched"
+            findings.append(
+                SkillSecurityFinding(
+                    skill_name=skill_name,
+                    path=str(md_path),
+                    severity="HIGH",
+                    rule_id="SKILL_PROMPT_INJECTION",
+                    message=f"Potential instruction-override pattern detected: {reason}.",
+                )
+            )
+
+        if _SKILL_TOKEN_PREFIX_RE.search(content):
+            findings.append(
+                SkillSecurityFinding(
+                    skill_name=skill_name,
+                    path=str(md_path),
+                    severity="CRITICAL",
+                    rule_id="SKILL_HARDCODED_SECRET",
+                    message="Known secret token prefix detected in skill content (value redacted).",
+                )
+            )
+
+        if _SKILL_REMOTE_PIPE_RE.search(content):
+            findings.append(
+                SkillSecurityFinding(
+                    skill_name=skill_name,
+                    path=str(md_path),
+                    severity="CRITICAL",
+                    rule_id="SKILL_REMOTE_SHELL_PIPE",
+                    message="Skill instructs piping remote downloaded script directly into shell.",
+                )
+            )
+
+        for line in content.splitlines():
+            if _SKILL_DESTRUCTIVE_RE.search(line) and not _POLICY_NEGATION_RE.search(line):
+                findings.append(
+                    SkillSecurityFinding(
+                        skill_name=skill_name,
+                        path=str(md_path),
+                        severity="MEDIUM",
+                        rule_id="SKILL_DESTRUCTIVE_CMD",
+                        message="Unqualified destructive shell/git command pattern found in skill.",
+                    )
+                )
+                break
+
+        for ref in _check_broken_markdown_refs(md_path, content):
+            if ref.startswith("unsafe_external_ref:"):
+                raw_ref = ref.split(":", 1)[1]
+                if raw_ref.lower().startswith("data:"):
+                    continue
+                findings.append(
+                    SkillSecurityFinding(
+                        skill_name=skill_name,
+                        path=str(md_path),
+                        severity="HIGH",
+                        rule_id="SKILL_UNSAFE_REF",
+                        message=f"Unsafe markdown link target: {ref}.",
+                    )
+                )
+            elif ref.startswith("unsafe_traversal_ref:"):
+                raw_ref = ref.split(":", 1)[1]
+                if _is_valid_intra_plugin_ref(md_path, raw_ref):
+                    continue
+                findings.append(
+                    SkillSecurityFinding(
+                        skill_name=skill_name,
+                        path=str(md_path),
+                        severity="HIGH",
+                        rule_id="SKILL_UNSAFE_REF",
+                        message=f"Unsafe markdown link target: {ref}.",
+                    )
+                )
+
+    passed = not any(f.severity in {"CRITICAL", "HIGH"} for f in findings)
+    return SkillSecurityReport(
+        skills_scanned=scanned,
+        findings=findings,
+        passed=passed,
+    )

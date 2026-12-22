@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from engine.redactor import redact_data
 
@@ -448,3 +451,226 @@ def verify_stdio_mcp_process_lifecycle(
         "reconnect_restart_ok": reconnect_ok,
         "crash_cleanup_ok": crash_cleanup_ok,
     }
+
+
+_SECRET_KEY_RE = re.compile(
+    r"(token|api[_-]?key|secret|password|passwd|private[_-]?key|auth|credential)",
+    re.IGNORECASE,
+)
+_ENV_PLACEHOLDER_RE = re.compile(
+    r"^(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|<[^>]+>|your[_-]|xxx+$)",
+    re.IGNORECASE,
+)
+_TOKEN_PREFIX_RE = re.compile(
+    r"(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|xox[bp]-[0-9A-Za-z-]{10,})"
+)
+_REMOTE_PIPE_RE = re.compile(
+    r"((curl|wget)\s+[^|;\n]+\|\s*(sh|bash|zsh)|iex\s*\([^)]*(iwr|irm|invoke-webrequest|downloadstring))",
+    re.IGNORECASE,
+)
+_SHELL_BIN_RE = re.compile(r"^(sh|bash|zsh|cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe)$", re.IGNORECASE)
+_DANGEROUS_SHELL_FLAG_RE = re.compile(
+    r"^(-c|/c|-enc|-encodedcommand|bypass)$",
+    re.IGNORECASE,
+)
+_VERSIONED_PKG_RE = re.compile(r"^(@[^/]+/)?[^@]+@.+$")
+_ROOT_PATH_RE = re.compile(r"^(/|c:\\|c:/|~/?)$", re.IGNORECASE)
+
+
+class McpSecurityFinding(BaseModel):
+    """Redacted static security finding discovered in an MCP server configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    server_name: str
+    source: str
+    severity: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+    rule_id: str
+    message: str
+
+
+class McpSecurityReport(BaseModel):
+    """Aggregated static security scan report across global and plugin MCP configs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scanned_files: list[str] = Field(default_factory=list)
+    servers_scanned: int = 0
+    findings: list[McpSecurityFinding] = Field(default_factory=list)
+    passed: bool = True
+
+
+def _inspect_single_mcp_server(
+    server_name: str,
+    cfg: dict[str, Any],
+    source: str,
+) -> list[McpSecurityFinding]:
+    """Run static AgentShield-style security checks on one MCP server definition."""
+    findings: list[McpSecurityFinding] = []
+    cmd_raw = str(cfg.get("command", "")).strip()
+    args_raw = cfg.get("args")
+    args = [str(a) for a in args_raw] if isinstance(args_raw, list) else []
+    env_raw = cfg.get("env")
+    env = env_raw if isinstance(env_raw, dict) else {}
+
+    for key, val in env.items():
+        val_str = str(val).strip()
+        if not val_str:
+            continue
+        if _TOKEN_PREFIX_RE.search(val_str):
+            findings.append(
+                McpSecurityFinding(
+                    server_name=server_name,
+                    source=source,
+                    severity="CRITICAL",
+                    rule_id="MCP_HARDCODED_SECRET",
+                    message=f"Known secret token prefix detected in env key {key!r} (value redacted).",
+                )
+            )
+            continue
+        if _SECRET_KEY_RE.search(str(key)) and not _ENV_PLACEHOLDER_RE.match(val_str):
+            findings.append(
+                McpSecurityFinding(
+                    server_name=server_name,
+                    source=source,
+                    severity="CRITICAL",
+                    rule_id="MCP_HARDCODED_SECRET",
+                    message=f"Potential hardcoded credential in env key {key!r} (value redacted).",
+                )
+            )
+
+    joined_cmd = " ".join([cmd_raw, *args]).strip()
+    if _TOKEN_PREFIX_RE.search(joined_cmd):
+        findings.append(
+            McpSecurityFinding(
+                server_name=server_name,
+                source=source,
+                severity="CRITICAL",
+                rule_id="MCP_HARDCODED_SECRET",
+                message="Known secret token prefix detected in command/args (value redacted).",
+            )
+        )
+
+    if _REMOTE_PIPE_RE.search(joined_cmd):
+        findings.append(
+            McpSecurityFinding(
+                server_name=server_name,
+                source=source,
+                severity="CRITICAL",
+                rule_id="MCP_REMOTE_SHELL_PIPE",
+                message="Remote script download piped directly into shell execution.",
+            )
+        )
+
+    cmd_base = Path(cmd_raw).name if cmd_raw else ""
+    if _SHELL_BIN_RE.match(cmd_base) and any(_DANGEROUS_SHELL_FLAG_RE.match(a.strip()) for a in args):
+        findings.append(
+            McpSecurityFinding(
+                server_name=server_name,
+                source=source,
+                severity="HIGH",
+                rule_id="MCP_DANGEROUS_SHELL_FLAG",
+                message=f"Shell launcher {cmd_base!r} uses inline execution or policy-bypass flag.",
+            )
+        )
+
+    if cmd_base.lower() in {"npx", "npx.cmd"} and any(a in {"-y", "--yes"} for a in args):
+        pkg_candidates = [a for a in args if not a.startswith("-") and not _ROOT_PATH_RE.match(a)]
+        if pkg_candidates and not _VERSIONED_PKG_RE.match(pkg_candidates[0]):
+            findings.append(
+                McpSecurityFinding(
+                    server_name=server_name,
+                    source=source,
+                    severity="MEDIUM",
+                    rule_id="MCP_UNPINNED_NPX",
+                    message=f"Unpinned auto-installed package {pkg_candidates[0]!r} via npx -y.",
+                )
+            )
+
+    if any(_ROOT_PATH_RE.match(a.strip()) for a in args):
+        findings.append(
+            McpSecurityFinding(
+                server_name=server_name,
+                source=source,
+                severity="HIGH",
+                rule_id="MCP_BROAD_ROOT_ACCESS",
+                message="Filesystem root or home directory passed directly in MCP server args.",
+            )
+        )
+
+    return findings
+
+
+def scan_mcp_config_security(
+    global_mcp_path: Path | None = None,
+    plugins_root: Path | None = None,
+) -> McpSecurityReport:
+    """Scan global and plugin mcp_config.json files for secrets, injection, and risky launch flags.
+
+    Args:
+        global_mcp_path: Optional override for `~/.gemini/config/mcp_config.json`.
+        plugins_root: Optional override for `~/.gemini/config/plugins`.
+
+    Returns:
+        Validated McpSecurityReport containing redacted findings and pass status.
+    """
+    g_path = global_mcp_path or (Path.home() / ".gemini" / "config" / "mcp_config.json")
+    p_root = plugins_root or (Path.home() / ".gemini" / "config" / "plugins")
+
+    targets: list[tuple[str, Path]] = []
+    if g_path.exists():
+        targets.append(("global", g_path))
+    if p_root.exists():
+        for pdir in sorted(p_root.iterdir()):
+            if not pdir.is_dir():
+                continue
+            p_mcp = pdir / "mcp_config.json"
+            if p_mcp.exists():
+                targets.append((f"plugin:{pdir.name}", p_mcp))
+
+    scanned_files: list[str] = []
+    findings: list[McpSecurityFinding] = []
+    servers_scanned = 0
+
+    for source, cfg_path in targets:
+        scanned_files.append(str(cfg_path))
+        try:
+            with cfg_path.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(
+                McpSecurityFinding(
+                    server_name="<file>",
+                    source=source,
+                    severity="MEDIUM",
+                    rule_id="MCP_MALFORMED_CONFIG",
+                    message=f"Could not parse MCP config JSON: {type(exc).__name__}.",
+                )
+            )
+            continue
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("mcpServers"), dict):
+            findings.append(
+                McpSecurityFinding(
+                    server_name="<file>",
+                    source=source,
+                    severity="MEDIUM",
+                    rule_id="MCP_MALFORMED_CONFIG",
+                    message="MCP config must be a JSON object with an 'mcpServers' mapping.",
+                )
+            )
+            continue
+
+        for srv_name, srv_cfg in sorted(payload["mcpServers"].items()):
+            if not isinstance(srv_cfg, dict):
+                continue
+            servers_scanned += 1
+            findings.extend(_inspect_single_mcp_server(str(srv_name), srv_cfg, source))
+
+    passed = not any(f.severity in {"CRITICAL", "HIGH"} for f in findings)
+    return McpSecurityReport(
+        scanned_files=scanned_files,
+        servers_scanned=servers_scanned,
+        findings=findings,
+        passed=passed,
+    )
