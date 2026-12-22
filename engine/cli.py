@@ -52,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("keywords", nargs="?", default="")
     p_query.add_argument("--limit", type=int, default=5)
     p_query.add_argument("--include-unverified", action="store_true")
+    p_query.add_argument("--workspace", action="append", default=None, help="Active workspace path for two-tier isolation")
+    p_query.add_argument("--domain", default=None, help="Active domain for hard domain-tier isolation")
 
     p_add = sub.add_parser("add", help="Add a new knowledge item")
     p_add.add_argument("--id", dest="item_id", default="")
@@ -196,6 +198,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_cost = sub.add_parser("cost-report", help="Show phase/agent/model/skill Cost Intelligence")
     p_cost.add_argument("--conversation-id", default="")
 
+    p_ebudget = sub.add_parser(
+        "evolution-budget",
+        help="Show self-evolution budget ledger totals (rollouts, retries, promotions, scope blocks)",
+    )
+    p_ebudget.add_argument("--conversation-id", default="")
+    p_ebudget.add_argument("--scope", default="")
+    p_ebudget.add_argument("--limit", type=int, default=20)
+
+    p_chist = sub.add_parser(
+        "contrastive-history",
+        help="List anonymized contrastive promotion evaluation audit records",
+    )
+    p_chist.add_argument("--target-type", default="")
+    p_chist.add_argument("--target-id", default="")
+    p_chist.add_argument("--limit", type=int, default=20)
+
+    p_ceval = sub.add_parser(
+        "contrastive-eval",
+        help="Run anonymized baseline-vs-challenger contrastive evaluation on two knowledge items",
+    )
+    p_ceval.add_argument("--baseline-id", required=True)
+    p_ceval.add_argument("--challenger-id", required=True)
+    p_ceval.add_argument("--promote", action="store_true")
+    p_ceval.add_argument("--status", choices=["VERIFIED", "ACTIVE"], default="VERIFIED")
+    p_ceval.add_argument("--min-margin", type=float, default=0.03)
+
     p_app = sub.add_parser("approve-proposal", help="Mark an improvement proposal approved")
     p_app.add_argument("proposal_id")
     p_app.add_argument("--note", default="")
@@ -257,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
                 keywords=args.keywords,
                 include_unverified=args.include_unverified,
                 limit=args.limit,
+                workspace_paths=args.workspace,
+                domain=args.domain,
             )
             failures = store.query_failures(keywords=args.keywords, limit=args.limit)
             out = {
@@ -443,6 +473,51 @@ def main(argv: list[str] | None = None) -> int:
             ).model_dump()
         case "cost-report":
             out = UsageGovernor(store=store).generate_cost_report(conversation_id=args.conversation_id)
+        case "evolution-budget":
+            summary = store.get_evolution_budget_summary(
+                conversation_id=args.conversation_id,
+                scope=args.scope,
+            )
+            entries = store.list_evolution_budget_entries(
+                conversation_id=args.conversation_id,
+                scope=args.scope,
+                limit=args.limit,
+            )
+            out = {
+                "summary": summary.model_dump(),
+                "recent_entries": [e.model_dump() for e in entries],
+            }
+        case "contrastive-history":
+            evals = store.list_contrastive_evaluations(
+                target_type=args.target_type,
+                target_id=args.target_id,
+                limit=args.limit,
+            )
+            out = {"evaluations": [e.model_dump() for e in evals]}
+        case "contrastive-eval":
+            from engine.contrastive_evaluator import evaluate_knowledge_contrastive
+
+            base_item = store.get_knowledge(args.baseline_id)
+            chal_item = store.get_knowledge(args.challenger_id)
+            if base_item is None:
+                raise KeyError(f"Baseline item {args.baseline_id!r} not found.")
+            if chal_item is None:
+                raise KeyError(f"Challenger item {args.challenger_id!r} not found.")
+            if args.promote:
+                out = store.promote_knowledge_contrastive(
+                    baseline_id=args.baseline_id,
+                    challenger_item=chal_item,
+                    target_status=KnowledgeStatus(args.status),
+                    min_margin=args.min_margin,
+                )
+            else:
+                res = evaluate_knowledge_contrastive(
+                    baseline=base_item,
+                    challenger=chal_item,
+                    min_margin=args.min_margin,
+                )
+                store.record_contrastive_evaluation(res)
+                out = res.model_dump()
         case "approve-proposal":
             out = store.update_proposal_status(args.proposal_id, "approved", note=args.note, actor=args.actor).model_dump()
         case "reject-proposal":

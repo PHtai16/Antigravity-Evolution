@@ -84,7 +84,35 @@ def _inject_verified_context_for_query(
             failure_limit=2,
             include_unverified_failures=False,
             workspace_paths=hook_input.workspacePaths,
+            active_domain=plan.domain,
         )
+        if pack.items or pack.failures or pack.scope_blocked_count > 0:
+            import uuid
+            from engine.models import EvolutionBudgetEntry
+
+            active_scope = (
+                f"repo:{Path(hook_input.workspacePaths[0]).name.strip().lower()}"
+                if hook_input.workspacePaths
+                else (f"domain:{plan.domain}" if plan.domain and plan.domain != "general" else "global")
+            )
+            store.record_evolution_budget(
+                EvolutionBudgetEntry(
+                    budget_id=f"eb-ctx-{uuid.uuid4().hex[:10]}",
+                    conversation_id=hook_input.conversationId or "",
+                    operation_kind="context_injection",
+                    scope=active_scope,
+                    rollouts=0,
+                    improvement_stages=0,
+                    retries=0,
+                    llm_calls=0,
+                    items_evaluated=len(pack.items) + len(pack.failures) + pack.scope_blocked_count,
+                    items_promoted=len(pack.items),
+                    items_rejected=0,
+                    items_blocked_by_scope=pack.scope_blocked_count,
+                    context_bytes_injected=pack.total_bytes,
+                    notes=f"domain={plan.domain}",
+                )
+            )
         if pack.rendered_text:
             msg_parts.append(pack.rendered_text)
 
@@ -198,7 +226,7 @@ def handle_pre_invocation(hook_input: Any, store: Any) -> dict[str, Any]:
                 for m in raw_matches
                 if is_workspace_compatible(
                     m.environment_scope,
-                    f"{m.title} {m.summary}",
+                    f"{m.title}\n{m.summary}\n{m.content}",
                     hook_input.workspacePaths,
                 )
             ][:2]

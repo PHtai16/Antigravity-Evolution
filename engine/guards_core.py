@@ -377,16 +377,6 @@ def try_pre_invocation_fast(payload: dict[str, Any], store_dir: Path | None) -> 
             "injectSteps": [{"errorMessage": {"userMessage": redact_text(msg)}}],
             "terminationBehavior": "terminate",
         }
-    inv_num = int(payload.get("invocationNum", 0) or 0)
-    if inv_num >= MAX_INVOCATIONS_PER_TURN:
-        msg = (
-            f"UsageGovernor turn budget reached "
-            f"({inv_num}/{MAX_INVOCATIONS_PER_TURN} invocations). Pausing to prevent runaway loop."
-        )
-        return {
-            "injectSteps": [{"errorMessage": {"userMessage": msg}}],
-            "terminationBehavior": "terminate",
-        }
     if has_guard_flag(store_dir, cid, "last_err"):
         return None
     last_input = str(payload.get("lastUserInput", "") or "").strip()

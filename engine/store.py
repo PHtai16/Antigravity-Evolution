@@ -6,6 +6,7 @@ from typing import Any
 
 from engine._store._base import _StoreConnectionBase
 from engine._store._blueprints_runtime import _BlueprintsRuntimeMixin
+from engine._store._evolution_ledger import _EvolutionLedgerMixin
 from engine._store._failures_events import _FailuresEventsMixin
 from engine._store._helpers import (
     CURRENT_SCHEMA_VERSION,
@@ -38,6 +39,7 @@ class EvolutionStore(
     _FailuresEventsMixin,
     _ProposalsAuditMixin,
     _TelemetrySessionsMixin,
+    _EvolutionLedgerMixin,
     _BlueprintsRuntimeMixin,
     _ResourceLeasesMixin,
 ):

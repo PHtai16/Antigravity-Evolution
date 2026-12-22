@@ -373,6 +373,7 @@
               <div class="item-summary">${esc(it.summary)}</div>
               <div class="item-footer">
                 <div class="badges">
+                  <span class="badge">${esc(it.environment_scope || "global")}</span>
                   <span class="badge badge-ok">conf ${(Number(it.confidence || 0) * 100).toFixed(0)}%</span>
                   <span class="badge">used ${esc(it.usage_count)}</span>
                   <span class="badge badge-ok">+${esc(it.helpful_count || 0)} helpful</span>
@@ -422,15 +423,44 @@
 
         const healthEl = document.getElementById("health-list");
         const agents = data.agent_stats || [];
+        const budget = data.evolution_budget || {};
+        const evals = data.contrastive_evaluations || [];
+        const budgetCard = `
+          <div class="item-card">
+            <div class="item-head">
+              <div class="item-title">Evolution Budget &amp; Scope Isolation Ledger</div>
+              <span class="badge badge-ok">0-LLM ratio: ${budget.zero_llm_ratio != null ? (Number(budget.zero_llm_ratio) * 100).toFixed(0) + "%" : "n/a"}</span>
+            </div>
+            <div class="item-summary">
+              Rollouts: ${esc(budget.total_rollouts ?? 0)} \u00b7 Stages: ${esc(budget.total_improvement_stages ?? 0)} \u00b7
+              Retries: ${esc(budget.total_retries ?? 0)} \u00b7 LLM calls: ${esc(budget.total_llm_calls ?? 0)} \u00b7
+              Promoted: ${esc(budget.total_items_promoted ?? 0)} / Rejected: ${esc(budget.total_items_rejected ?? 0)} \u00b7
+              Scope leaks blocked: ${esc(budget.total_scope_blocks ?? 0)}
+            </div>
+          </div>
+        `;
+        const evalCards = evals.slice(0, 5).map((ev) => `
+          <div class="item-card">
+            <div class="item-head">
+              <div class="item-title">[Contrastive ${esc(ev.target_type)}] ${esc(ev.target_id)}</div>
+              <span class="badge ${ev.promote_challenger ? "badge-ok" : "badge-warn"}">winner: ${esc(ev.winner)} (${ev.score_delta >= 0 ? "+" : ""}${Number(ev.score_delta || 0).toFixed(3)})</span>
+            </div>
+            <div class="item-summary">${esc(ev.why)}</div>
+            <div class="item-footer">
+              <span>Scope: ${esc(ev.scope || "global")}</span>
+              <span>Slot: ${esc(ev.winning_slot || "TIE")}</span>
+            </div>
+          </div>
+        `).join("");
         healthEl.innerHTML = `
           <div class="item-card">
             <div class="item-title">Hook &amp; Store Engine</div>
             <div class="item-summary">
               SQLite FTS5 BM25 ranking active \u00b7 Failure patterns stored: ${esc(stats.failure_patterns_count ?? 0)} \u00b7
-              Autonomous Stop maintenance &amp; fast-path python -S guards active.
+              Two-tier domain/workspace isolation &amp; fast-path python -S guards active.
             </div>
           </div>
-        ` + agents.map((ag) => `
+        ` + budgetCard + evalCards + agents.map((ag) => `
           <div class="item-card">
             <div class="item-head">
               <div class="item-title">${esc(ag.agent_name)}</div>

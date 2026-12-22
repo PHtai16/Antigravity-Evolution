@@ -232,7 +232,10 @@ def promote_skill(
     target_status: SkillLifecycleStatus = SkillLifecycleStatus.VERIFIED,
     evidence: str = "",
 ) -> SkillSpec:
-    """Promote a tested skill to VERIFIED or DEPLOYED, never bypassing testing."""
+    """Promote a tested skill to VERIFIED or DEPLOYED after anonymized contrastive evaluation."""
+    from engine.contrastive_evaluator import evaluate_skill_contrastive
+    from engine.models import EvolutionBudgetEntry
+
     if target_status not in {SkillLifecycleStatus.VERIFIED, SkillLifecycleStatus.DEPLOYED}:
         raise ValueError(f"Unsupported promotion target: {target_status.value}")
     spec = store.get_skill_spec(skill_id)
@@ -245,9 +248,34 @@ def promote_skill(
     if not spec.test_evidence.strip() or not spec.cost_benefit_evidence.strip():
         raise ValueError("Skill lacks required test or cost/benefit evidence for promotion.")
 
+    eval_result = evaluate_skill_contrastive(challenger=spec)
+    store.record_contrastive_evaluation(eval_result)
+    store.record_evolution_budget(
+        EvolutionBudgetEntry(
+            budget_id=f"eb-sk-{uuid.uuid4().hex[:10]}",
+            operation_kind="skill_promotion",
+            scope=eval_result.scope,
+            rollouts=0,
+            improvement_stages=1,
+            retries=0,
+            llm_calls=0,
+            items_evaluated=2,
+            items_promoted=1 if eval_result.promote_challenger else 0,
+            items_rejected=0 if eval_result.promote_challenger else 1,
+            notes=eval_result.why[:240],
+        )
+    )
+    if not eval_result.promote_challenger:
+        raise ValueError(
+            f"Contrastive promotion gate rejected skill {skill_id!r}: {eval_result.why}"
+        )
+
     spec.status = target_status
     note = evidence.strip() or spec.test_evidence
-    spec.changelog = [*spec.changelog, f"Promoted to {target_status.value}: {note}"]
+    spec.changelog = [
+        *spec.changelog,
+        f"Promoted to {target_status.value} ({eval_result.evaluation_id}): {note}",
+    ]
     saved = store.save_skill_spec(spec, change_reason=f"Promoted to {target_status.value}")
     if saved.skill_path:
         Path(saved.skill_path).write_text(render_skill_markdown(saved), encoding="utf-8")

@@ -170,7 +170,6 @@ def evaluate_intake_clarity(
     if any(p.search(cleaned) for p in _FAST_PATH_PATTERNS) or any(p.search(cleaned) for p in _TIER_0_PATTERNS):
         return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
 
-    # Ongoing conversation turns carry prior context; do not falsely block short follow-up commands
     if intake_clarified or prompt_turn_count >= 1:
         return IntakeClarityAssessment(status=IntakeClarityStatus.CLEAR_TO_EXECUTE)
 
@@ -355,8 +354,14 @@ def build_context_pack(
     failure_limit: int = 3,
     include_unverified_failures: bool = False,
     workspace_paths: list[str] | None = None,
+    active_domain: str | None = None,
 ) -> ContextPack:
-    """Select bounded, verified, workspace-scoped knowledge and deduplicated failure snippets."""
+    """Select bounded, verified, two-tier workspace/domain-scoped knowledge and failure snippets."""
+    resolved_domain = (
+        active_domain.strip().lower()
+        if active_domain and active_domain.strip()
+        else classify_domain(keywords)
+    )
     candidates = store.query_knowledge(
         keywords=keywords,
         include_unverified=False,
@@ -371,6 +376,7 @@ def build_context_pack(
 
     fresh_items: list[KnowledgeItem] = []
     stale_ids: list[str] = []
+    scope_blocked = 0
     seen_item_sigs: set[str] = set()
     for item in candidates:
         if item.status not in {KnowledgeStatus.ACTIVE, KnowledgeStatus.VERIFIED}:
@@ -382,9 +388,11 @@ def build_context_pack(
             continue
         if not is_workspace_compatible(
             item.environment_scope,
-            f"{item.title} {item.summary}",
+            f"{item.title}\n{item.summary}\n{item.content}",
             workspace_paths,
+            active_domain=resolved_domain,
         ):
+            scope_blocked += 1
             continue
         embedded_cmd = extract_embedded_recovery_command(item.summary, item.content)
         if embedded_cmd and not inspect_command_integrity(embedded_cmd).is_complete:
@@ -418,6 +426,7 @@ def build_context_pack(
                 "title": item.title,
                 "version": item.version,
                 "source": item.source,
+                "scope": item.environment_scope,
                 "confidence": item.confidence,
                 "updated_at": item.updated_at,
                 "reason": "keyword_match_verified_fresh",
@@ -442,7 +451,9 @@ def build_context_pack(
             fail.environment,
             f"{fail.technology} {fail.symptoms} {fail.resolution}",
             workspace_paths,
+            active_domain=resolved_domain,
         ):
+            scope_blocked += 1
             continue
         res_cmd = re.sub(r"^Use\s+[A-Za-z0-9_]+:\s*", "", fail.resolution.strip()).strip()
         if res_cmd and not inspect_command_integrity(res_cmd).is_complete:
@@ -476,6 +487,8 @@ def build_context_pack(
             items=[],
             failures=[],
             stale_detected_ids=stale_ids,
+            scope_blocked_count=scope_blocked,
+            active_domain=resolved_domain,
             total_bytes=0,
             rendered_text="",
         )
@@ -485,6 +498,8 @@ def build_context_pack(
         items=selected_items,
         failures=selected_failures,
         stale_detected_ids=stale_ids,
+        scope_blocked_count=scope_blocked,
+        active_domain=resolved_domain,
         total_bytes=len(rendered.encode("utf-8")),
         rendered_text=rendered,
     )
@@ -605,7 +620,6 @@ def plan_adaptive_execution(
     matched_skills = _matching_skills_for_domain(domain, store)
 
     matched_domains = sum(1 for _, pat in _DOMAIN_PATTERNS if pat.search(text))
-    # Do not over-orchestrate purely from file count when work stays in one specialty at TIER_1
     distinct_exts = {Path(p).suffix.lower() for p in (workspace_files or []) if Path(p).suffix}
     cross_file_multi_domain = len(workspace_files or []) >= 4 and (len(distinct_exts) >= 2 or matched_domains >= 2)
     needs_multi_agent = (
@@ -669,7 +683,7 @@ def build_scoped_handoff(
     max_bytes: int = 2400,
 ) -> ScopedContextBundle:
     """Construct a minimal role-scoped handoff bundle without broadcasting full history."""
-    from engine.models import ScopedContextBundle  # noqa: PLC0415
+    from engine.models import ScopedContextBundle
 
     clean_task = redact_text(task_context.strip())
     clean_shared = redact_text(shared_context.strip())
@@ -706,7 +720,6 @@ def compact_context(text: str, max_bytes: int = 2000) -> str:
         return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
     raw_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-    # Deduplicate identical repeated lines (preserving order) before priority ranking
     lines: list[str] = list(dict.fromkeys(raw_lines))
     if len(lines) > 1:
         priority_lines = [ln for ln in lines if _PRIORITY_LINE_RE.search(ln)]
@@ -735,7 +748,7 @@ def measure_handoff_efficiency(
     key_terms: list[str] | None = None,
 ) -> HandoffEfficiencyReport:
     """Measure byte reduction and critical-fact retention of a scoped handoff bundle."""
-    from engine.models import HandoffEfficiencyReport  # noqa: PLC0415
+    from engine.models import HandoffEfficiencyReport
 
     orig_bytes = len(redact_text(original_text).encode("utf-8"))
     handoff_bytes = bundle.total_bytes
@@ -759,7 +772,7 @@ def evaluate_routing_feedback(
     min_recurring_inefficiencies: int = 2,
 ) -> dict[str, Any]:
     """Analyze completed ledger entries for recurring over-orchestration without single-run knee-jerks."""
-    from engine.models import ImprovementProposal  # noqa: PLC0415
+    from engine.models import ImprovementProposal
 
     entries = store.list_cost_entries()
     inefficient_ids: list[str] = []

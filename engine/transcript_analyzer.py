@@ -914,7 +914,7 @@ def _persist_causal_lessons(
             else None
         )
         lesson_scope = infer_workspace_scope(
-            f"{clean_failed} {clean_recovery}",
+            f"{clean_failed}\n{clean_recovery}\n{clean_symptom}",
             workspace_paths=ws_hint,
         )
         if (

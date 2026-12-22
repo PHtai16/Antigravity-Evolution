@@ -464,44 +464,181 @@ _PLUGIN_REPO_PATH_RE = re.compile(
     r"\.gemini[\\/]config[\\/]plugins[\\/]([A-Za-z0-9_.-]+)",
     re.IGNORECASE,
 )
+_REMOTE_REPO_URL_RE = re.compile(
+    r"(?:api\.github\.com/repos/|github\.com/|raw\.githubusercontent\.com/|gitlab\.com/|bitbucket\.org/)"
+    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_NON_REPO_URL_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "settings",
+        "issues",
+        "pulls",
+        "explore",
+        "topics",
+        "login",
+        "signup",
+        "features",
+        "marketplace",
+        "orgs",
+        "users",
+        "pricing",
+        "about",
+        "docs",
+    }
+)
+_PROJECT_RUNTIME_DB_RE = re.compile(
+    r"(?:\.runtime[\\/]|sqlite3\.connect\(\s*[\"'][^\"']*?[\\/]?)"
+    r"([A-Za-z0-9_.-]+?)\.(?:db|sqlite|sqlite3)\b",
+    re.IGNORECASE,
+)
+_STANDALONE_PROJECT_DB_RE = re.compile(
+    r"(?:^|[\s\"'`(=/\\])([A-Za-z][A-Za-z0-9_-]{2,})\.(?:db|sqlite|sqlite3)\b",
+    re.IGNORECASE,
+)
+_GENERIC_DB_NAMES: frozenset[str] = frozenset(
+    {
+        "test",
+        "sample",
+        "example",
+        "demo",
+        "temp",
+        "tmp",
+        "app",
+        "data",
+        "main",
+        "local",
+        "memory",
+    }
+)
+_KNOWN_GLOBAL_OS_SCOPES: frozenset[str] = frozenset(
+    {"", "global", "windows", "linux", "macos", "darwin"}
+)
 _REPO_RELATIVE_SUBPATH_RE = re.compile(
     r"(?:(?:^|[\s\"'`(=])(?:ui[\\/]src|core[\\/.](?:runtime|orchestration|events|tools|tasks|skills)|"
     r"tools[\\/.](?:registry_bootstrap|code|files)|engines[\\/](?:antigravity|[A-Za-z0-9_-]+)|"
     r"agents[\\/]roles[\\/]|docs[\\/](?:PROGRESS|governance)[\\/.]|"
     r"tests[\\/](?:unit|integration|runtime|quality|stage_a|e2e|skills|orchestration|api|acceptance|\*\*)|"
-    r"api[\\/]routes_|apps[\\/]|scripts[\\/]|\.venv[\\/]Scripts[\\/]python)"
+    r"api[\\/]routes_|apps[\\/]|scripts[\\/]|\.runtime[\\/]|\.venv[\\/]Scripts[\\/]python)"
     r"|\b[0-9a-f]{7}\s+(?:feat|fix|docs|chore|refactor|test)\("
     r"|\b(?:NEAClient\.__init__|WorkflowLifecycleController)\b)",
     re.IGNORECASE,
 )
 
 
+def normalize_scope_slug(raw: str) -> str:
+    """Normalize a workspace, repository, or project database name into a canonical slug."""
+    cleaned = re.sub(r"\.git$", "", (raw or "").strip().lower())
+    slug = re.sub(r"[^a-z0-9]+", "-", cleaned).strip("-")
+    return slug
+
+
+def detect_project_specific_markers(text: str) -> list[str]:
+    """Detect repository URLs, project paths, or project-local DB markers inside text."""
+    sample = (text or "").strip()
+    if not sample:
+        return []
+    markers: list[str] = []
+
+    for match in _PLUGIN_REPO_PATH_RE.finditer(sample):
+        slug = normalize_scope_slug(match.group(1))
+        if slug:
+            markers.append(f"repo:{slug}")
+
+    for match in _WORKSPACE_PROJECT_PATH_RE.finditer(sample):
+        slug = normalize_scope_slug(match.group(1))
+        if slug:
+            markers.append(f"repo:{slug}")
+
+    for match in _REMOTE_REPO_URL_RE.finditer(sample):
+        owner = match.group(1).strip().lower()
+        repo = normalize_scope_slug(match.group(2))
+        if owner not in _NON_REPO_URL_SEGMENTS and repo and repo not in _NON_REPO_URL_SEGMENTS:
+            markers.append(f"repo:{repo}")
+
+    for match in _PROJECT_RUNTIME_DB_RE.finditer(sample):
+        raw_db = match.group(1).strip().lower()
+        slug = normalize_scope_slug(raw_db)
+        if slug == "evolution":
+            markers.append("repo:antigravity-evolution")
+        elif slug and slug not in _GENERIC_DB_NAMES:
+            markers.append(f"repo:{slug}")
+
+    for match in _STANDALONE_PROJECT_DB_RE.finditer(sample):
+        raw_db = match.group(1).strip().lower()
+        slug = normalize_scope_slug(raw_db)
+        if slug == "evolution":
+            markers.append("repo:antigravity-evolution")
+        elif slug and slug not in _GENERIC_DB_NAMES and ("_" in raw_db or "-" in raw_db):
+            markers.append(f"repo:{slug}")
+
+    if not markers and _REPO_RELATIVE_SUBPATH_RE.search(sample):
+        markers.append("repo:legacy-project")
+
+    return list(dict.fromkeys(markers))
+
+
+def parse_environment_scope(environment_scope: str) -> tuple[str, str, str]:
+    """Parse two-tier environment_scope into (tier, workspace_slug, domain_name)."""
+    raw = (environment_scope or "").strip().lower()
+    if not raw or raw in _KNOWN_GLOBAL_OS_SCOPES:
+        return ("global", "", "")
+
+    ws_slug = ""
+    dom_name = ""
+    for segment in raw.split("|"):
+        part = segment.strip()
+        if part.startswith("repo:"):
+            ws_slug = normalize_scope_slug(part[5:])
+        elif part.startswith("workspace:"):
+            ws_slug = normalize_scope_slug(part[10:])
+        elif part.startswith("domain:"):
+            dom_name = normalize_scope_slug(part[7:])
+
+    if ws_slug:
+        return ("workspace", ws_slug, dom_name)
+    if dom_name:
+        return ("domain", "", dom_name)
+    return ("global", "", "")
+
+
 def infer_workspace_scope(
     text: str,
     workspace_paths: list[str] | None = None,
+    domain: str = "",
 ) -> str:
-    """Infer whether a lesson/failure belongs to a specific repository (`repo:<slug>`) or global OS scope."""
+    """Infer whether a lesson/failure belongs to a specific repository, domain, or global OS scope."""
     sample = (text or "").strip()
     if sample:
         m_plug = _PLUGIN_REPO_PATH_RE.search(sample)
         if m_plug:
-            return f"repo:{m_plug.group(1).strip().lower()}"
+            return f"repo:{normalize_scope_slug(m_plug.group(1))}"
         m_proj = _WORKSPACE_PROJECT_PATH_RE.search(sample)
         if m_proj:
-            return f"repo:{m_proj.group(1).strip().lower()}"
+            return f"repo:{normalize_scope_slug(m_proj.group(1))}"
+        markers = detect_project_specific_markers(sample)
+        concrete_markers = [m for m in markers if m != "repo:legacy-project"]
+        if concrete_markers:
+            return concrete_markers[0]
         if workspace_paths:
             for raw_wp in workspace_paths:
                 if not raw_wp:
                     continue
-                slug = Path(raw_wp).name.strip().lower()
-                if slug and len(slug) >= 3 and re.search(rf"\b{re.escape(slug)}\b", sample, re.IGNORECASE):
+                raw_name = Path(raw_wp).name.strip().lower()
+                slug = normalize_scope_slug(raw_name)
+                if raw_name and len(raw_name) >= 3 and re.search(
+                    rf"\b{re.escape(raw_name)}\b", sample, re.IGNORECASE
+                ):
                     return f"repo:{slug}"
             if _REPO_RELATIVE_SUBPATH_RE.search(sample):
-                first_slug = Path(workspace_paths[0]).name.strip().lower()
+                first_slug = normalize_scope_slug(Path(workspace_paths[0]).name)
                 if first_slug:
                     return f"repo:{first_slug}"
-        elif _REPO_RELATIVE_SUBPATH_RE.search(sample):
-            return "repo:legacy-project"
+        elif markers:
+            return markers[0]
+    clean_domain = normalize_scope_slug(domain)
+    if clean_domain and clean_domain not in {"general", "global", "unknown"}:
+        return f"domain:{clean_domain}"
     cur_os = platform.system().strip().lower()
     return "macos" if cur_os == "darwin" else (cur_os or "windows")
 
@@ -510,25 +647,37 @@ def is_workspace_compatible(
     environment_scope: str,
     text_hint: str,
     workspace_paths: list[str] | None = None,
+    active_domain: str | None = None,
 ) -> bool:
-    """Verify that a repo-scoped lesson or failure pattern matches the active workspace."""
-    active_slugs = {
-        Path(p).name.strip().lower()
-        for p in (workspace_paths or [])
-        if p and Path(p).name.strip()
-    }
-    scope = (environment_scope or "").strip().lower()
-    req_repo = scope[5:].strip() if scope.startswith("repo:") else ""
+    """Enforce two-tier hard isolation for workspace/repo and domain-scoped knowledge."""
+    active_slugs: set[str] = set()
+    for raw_wp in workspace_paths or []:
+        if not raw_wp:
+            continue
+        name = Path(raw_wp).name.strip().lower()
+        if name:
+            active_slugs.add(name)
+            norm = normalize_scope_slug(name)
+            if norm:
+                active_slugs.add(norm)
+
+    _, req_repo, req_domain = parse_environment_scope(environment_scope)
     if not req_repo:
         inferred = infer_workspace_scope(text_hint)
         if inferred.startswith("repo:"):
-            req_repo = inferred[5:].strip()
+            req_repo = normalize_scope_slug(inferred[5:])
 
     if req_repo:
-        return req_repo in active_slugs
+        if req_repo not in active_slugs:
+            return False
 
     if not active_slugs and _REPO_RELATIVE_SUBPATH_RE.search(text_hint or ""):
         return False
+
+    if req_domain:
+        norm_active = normalize_scope_slug(active_domain or "")
+        if not norm_active or norm_active == "general" or norm_active != req_domain:
+            return False
 
     return True
 

@@ -95,6 +95,10 @@ class EvolutionMCPServer:
         skills = self.store.list_skill_specs()
         proposals = self.store.list_proposals()
         agent_stats = self.store.get_agent_stats()
+        evolution_budget = self.store.get_evolution_budget_summary().model_dump()
+        contrastive_evals = [
+            ev.model_dump() for ev in self.store.list_contrastive_evaluations(limit=10)
+        ]
         subagent_roster = list_plugin_agents(plugin_root=self.plugin_root)
         context_profile = get_context_profile_status(config_path=self.config_path)
 
@@ -163,6 +167,8 @@ class EvolutionMCPServer:
             "skills": [sk.model_dump() for sk in skills],
             "proposals": proposal_dicts,
             "agent_stats": agent_stats,
+            "evolution_budget": evolution_budget,
+            "contrastive_evaluations": contrastive_evals,
             "subagents": subagent_roster,
             "context_profile": context_profile,
         }

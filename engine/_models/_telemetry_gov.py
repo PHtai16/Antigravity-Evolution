@@ -459,4 +459,48 @@ class TelemetryLedgerEntry(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class EvolutionBudgetEntry(BaseModel):
+    """Per-operation self-evolution budget and scope-isolation ledger record."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    budget_id: str
+    conversation_id: str = ""
+    operation_kind: str
+    scope: str = "global"
+    rollouts: int = Field(default=0, ge=0)
+    improvement_stages: int = Field(default=0, ge=0)
+    retries: int = Field(default=0, ge=0)
+    llm_calls: int = Field(default=0, ge=0)
+    items_evaluated: int = Field(default=0, ge=0)
+    items_promoted: int = Field(default=0, ge=0)
+    items_rejected: int = Field(default=0, ge=0)
+    items_blocked_by_scope: int = Field(default=0, ge=0)
+    context_bytes_injected: int = Field(default=0, ge=0)
+    estimated_cost_usd: float | None = Field(default=None, ge=0.0)
+    notes: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class EvolutionBudgetSummary(BaseModel):
+    """Aggregated budget ledger summary across self-improvement and retrieval passes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_entries: int = 0
+    total_rollouts: int = 0
+    total_improvement_stages: int = 0
+    total_retries: int = 0
+    total_llm_calls: int = 0
+    total_items_evaluated: int = 0
+    total_items_promoted: int = 0
+    total_items_rejected: int = 0
+    total_scope_blocks: int = 0
+    total_context_bytes_injected: int = 0
+    promotion_acceptance_rate: float | None = None
+    zero_llm_ratio: float | None = None
+    by_operation: dict[str, dict[str, int]] = Field(default_factory=dict)
+    by_scope: dict[str, dict[str, int]] = Field(default_factory=dict)
+
+
 

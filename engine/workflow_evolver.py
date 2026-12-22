@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import re
 from typing import Any
+import uuid
 
 from engine._models._primitives import (
     ArtifactKind,
@@ -22,6 +23,7 @@ from engine._store._helpers import (
     _sanitize_slug,
 )
 from engine.causal_learning import infer_workspace_scope, sanitize_instruction_text
+from engine.contrastive_evaluator import evaluate_workflow_contrastive
 from engine.routing import classify_domain
 from engine.skill_factory import (
     build_default_skill_spec,
@@ -171,7 +173,7 @@ def evolve_completed_workflow(
     extra_skill_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Capture, optimize, and crystallize verified multi-step workflows across sessions."""
-    from engine.models import ImprovementProposal, KnowledgeItem
+    from engine.models import EvolutionBudgetEntry, ImprovementProposal, KnowledgeItem
 
     if final_step_error or not tests_executed or is_child_subagent:
         return {"action": "skipped_unverified_or_child", "item_id": None, "skill_id": None}
@@ -248,6 +250,22 @@ def evolve_completed_workflow(
             change_description="Captured initial VERIFIED multi-step workflow playbook",
             reason="Multi-step task succeeded with passing automated tests",
         )
+        store.record_evolution_budget(
+            EvolutionBudgetEntry(
+                budget_id=f"eb-wf-{uuid.uuid4().hex[:10]}",
+                conversation_id=conversation_id,
+                operation_kind="workflow_evolution",
+                scope=wf_scope,
+                rollouts=1,
+                improvement_stages=1,
+                retries=error_count,
+                llm_calls=0,
+                items_evaluated=1,
+                items_promoted=1,
+                items_rejected=0,
+                notes=f"Initial VERIFIED workflow {item_id}",
+            )
+        )
         return {
             "action": "created_workflow",
             "item_id": item_id,
@@ -268,7 +286,31 @@ def evolve_completed_workflow(
     prev_steps, prev_retries, prev_sessions, prev_proc = _parse_workflow_metadata(existing.content)
     all_sessions = list(dict.fromkeys([*prev_sessions, sess_tok]))
     is_new_session = sess_tok not in prev_sessions
-    optimized = (error_count, step_count) < (prev_retries, prev_steps)
+    numbered_cand = "\n".join(f"{i}. {s}" for i, s in enumerate(procedure_steps, start=1))
+    cand_summary = sanitize_instruction_text(
+        f"Candidate {step_count}-step {domain} plan for {topic_label}: " + " -> ".join(procedure_steps)
+    )[:460]
+    cand_content = sanitize_instruction_text(
+        f"Signature: {wf_sig}\n"
+        f"Metrics: steps={step_count}, retries={error_count}\n"
+        f"Procedure:\n{numbered_cand}"
+    )
+    eval_result = evaluate_workflow_contrastive(
+        target_id=item_id,
+        scope=wf_scope,
+        prev_steps=prev_steps,
+        prev_retries=prev_retries,
+        prev_summary=existing.summary,
+        prev_content=existing.content,
+        new_steps=step_count,
+        new_retries=error_count,
+        new_summary=cand_summary,
+        new_content=cand_content,
+        tests_passed=tests_executed,
+    )
+    store.record_contrastive_evaluation(eval_result)
+    metric_improved = (error_count, step_count) < (prev_retries, prev_steps)
+    optimized = bool(eval_result.promote_challenger and metric_improved)
 
     best_steps = step_count if optimized else prev_steps
     best_retries = error_count if optimized else prev_retries
@@ -393,10 +435,27 @@ def evolve_completed_workflow(
                 except ValueError:
                     created_skill_id = None
 
+    store.record_evolution_budget(
+        EvolutionBudgetEntry(
+            budget_id=f"eb-wf-{uuid.uuid4().hex[:10]}",
+            conversation_id=conversation_id,
+            operation_kind="workflow_evolution",
+            scope=wf_scope,
+            rollouts=1,
+            improvement_stages=1,
+            retries=error_count,
+            llm_calls=0,
+            items_evaluated=2,
+            items_promoted=1 if optimized else 0,
+            items_rejected=0 if optimized else 1,
+            notes=eval_result.why[:240],
+        )
+    )
     return {
         "action": "optimized_workflow" if optimized else "corroborated_workflow",
         "item_id": item_id,
         "skill_id": created_skill_id,
         "optimized": optimized,
         "sessions_count": len(all_sessions),
+        "contrastive_evaluation_id": eval_result.evaluation_id,
     }

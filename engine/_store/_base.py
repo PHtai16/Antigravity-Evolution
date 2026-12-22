@@ -166,9 +166,10 @@ class _StoreConnectionBase:
             current_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if current_ver >= CURRENT_SCHEMA_VERSION:
                 has_mig = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('schema_migrations', 'evolution_budget_ledger', 'contrastive_evaluations')"
                 ).fetchone()
-                if has_mig is not None:
+                if has_mig is not None and int(has_mig[0]) == 3:
                     if db_key is not None:
                         _VERIFIED_SCHEMA_CACHE.add(db_key)
                     return
@@ -552,6 +553,53 @@ class _StoreConnectionBase:
                     ON telemetry_ledger (record_kind, created_at);
                 CREATE INDEX IF NOT EXISTS idx_telemetry_ledger_conv
                     ON telemetry_ledger (conversation_id, record_kind);
+
+                CREATE TABLE IF NOT EXISTS evolution_budget_ledger (
+                    budget_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    operation_kind TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    rollouts INTEGER NOT NULL DEFAULT 0,
+                    improvement_stages INTEGER NOT NULL DEFAULT 0,
+                    retries INTEGER NOT NULL DEFAULT 0,
+                    llm_calls INTEGER NOT NULL DEFAULT 0,
+                    items_evaluated INTEGER NOT NULL DEFAULT 0,
+                    items_promoted INTEGER NOT NULL DEFAULT 0,
+                    items_rejected INTEGER NOT NULL DEFAULT 0,
+                    items_blocked_by_scope INTEGER NOT NULL DEFAULT 0,
+                    context_bytes_injected INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_evolution_budget_op
+                    ON evolution_budget_ledger (operation_kind, created_at);
+                CREATE INDEX IF NOT EXISTS idx_evolution_budget_scope
+                    ON evolution_budget_ledger (scope, created_at);
+
+                CREATE TABLE IF NOT EXISTS contrastive_evaluations (
+                    evaluation_id TEXT PRIMARY KEY,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'global',
+                    blind_order_json TEXT NOT NULL,
+                    blind_mapping_json TEXT NOT NULL,
+                    winning_slot TEXT NOT NULL,
+                    winner TEXT NOT NULL,
+                    promote_challenger INTEGER NOT NULL DEFAULT 0,
+                    baseline_score REAL NOT NULL DEFAULT 0.0,
+                    challenger_score REAL NOT NULL DEFAULT 0.0,
+                    score_delta REAL NOT NULL DEFAULT 0.0,
+                    min_margin REAL NOT NULL DEFAULT 0.03,
+                    axis_breakdown_json TEXT NOT NULL,
+                    why TEXT NOT NULL DEFAULT '',
+                    experience_lesson TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_contrastive_eval_target
+                    ON contrastive_evaluations (target_type, target_id, created_at);
                 """
             )
             self._ensure_columns(
@@ -906,6 +954,8 @@ class _StoreConnectionBase:
             "resource_leases",
             "resource_conflicts",
             "telemetry_ledger",
+            "evolution_budget_ledger",
+            "contrastive_evaluations",
             "schema_migrations",
         )
         with closing(self._connect()) as conn, conn:

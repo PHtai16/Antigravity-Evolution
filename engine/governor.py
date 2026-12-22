@@ -579,22 +579,12 @@ class UsageGovernor:
         return {}
 
     def evaluate_pre_invocation(self, hook_input: HookInput) -> dict[str, Any]:
-        """Stop execution cleanly before calling the model if circuit breaker or turn cap hit."""
+        """Stop execution cleanly before calling the model if circuit breaker hit."""
         state = self.store.get_session_state(hook_input.conversationId)
         if state.circuit_open:
             msg = f"UsageGovernor circuit breaker stopped execution: {state.halt_reason}"
             return {
                 "injectSteps": [{"errorMessage": {"userMessage": redact_text(msg)}}],
-                "terminationBehavior": "terminate",
-            }
-        if hook_input.invocationNum >= self.budget.max_invocations_per_turn:
-            msg = (
-                f"UsageGovernor turn budget reached "
-                f"({hook_input.invocationNum}/{self.budget.max_invocations_per_turn} invocations). "
-                "Pausing to prevent runaway loop."
-            )
-            return {
-                "injectSteps": [{"errorMessage": {"userMessage": msg}}],
                 "terminationBehavior": "terminate",
             }
         return {}

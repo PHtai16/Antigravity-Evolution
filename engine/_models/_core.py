@@ -119,6 +119,8 @@ class ContextPack(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
     failures: list[dict[str, Any]] = Field(default_factory=list)
     stale_detected_ids: list[str] = Field(default_factory=list)
+    scope_blocked_count: int = Field(default=0, ge=0)
+    active_domain: str = ""
     total_bytes: int = Field(default=0, ge=0)
     rendered_text: str = ""
 

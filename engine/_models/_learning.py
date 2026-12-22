@@ -215,3 +215,52 @@ class LearningEffectivenessReport(BaseModel):
     repeated_error_after_learning_count: int = 0
     test_verified_recovery_ratio: float = 0.0
 
+
+class ContrastiveCandidate(BaseModel):
+    """Structured candidate snapshot compared blindly during contrastive promotion evaluation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_id: str
+    role: str = "challenger"
+    version: int = Field(default=1, ge=1)
+    summary: str = ""
+    content: str = ""
+    scope: str = "global"
+    step_count: int = Field(default=0, ge=0)
+    retry_count: int = Field(default=0, ge=0)
+    error_count: int = Field(default=0, ge=0)
+    tests_passed: bool = False
+    test_case_count: int = Field(default=0, ge=0)
+    helpful_count: int = Field(default=0, ge=0)
+    ineffective_count: int = Field(default=0, ge=0)
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    verification_score: float = Field(default=0.5, ge=0.0, le=1.0)
+    has_complete_commands: bool = True
+    has_project_leakage: bool = False
+    has_untrusted_override: bool = False
+
+
+class ContrastiveEvaluationResult(BaseModel):
+    """Auditable outcome of an anonymized baseline-vs-challenger contrastive evaluation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evaluation_id: str
+    target_type: str
+    target_id: str
+    scope: str = "global"
+    blind_order: list[str] = Field(default_factory=list)
+    blind_mapping: dict[str, str] = Field(default_factory=dict)
+    winning_slot: str = "TIE"
+    winner: str = "tie"
+    promote_challenger: bool = False
+    baseline_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    challenger_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    score_delta: float = 0.0
+    min_margin: float = Field(default=0.03, ge=0.0, le=1.0)
+    axis_breakdown: dict[str, dict[str, float]] = Field(default_factory=dict)
+    why: str = ""
+    experience_lesson: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+

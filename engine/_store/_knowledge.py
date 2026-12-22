@@ -97,7 +97,12 @@ class _KnowledgeStoreMixin:
     def _sanitize_knowledge(item: KnowledgeItem) -> KnowledgeItem:
         """Return a redacted, UUID-stripped, truncation-checked copy of a KnowledgeItem."""
         from engine.models import KnowledgeItem
-        from engine.causal_learning import extract_embedded_recovery_command, inspect_command_integrity, sanitize_instruction_text
+        from engine.causal_learning import (
+            extract_embedded_recovery_command,
+            infer_workspace_scope,
+            inspect_command_integrity,
+            sanitize_instruction_text,
+        )
         from engine.guards_core import detect_untrusted_override
         preserved_session_id = item.source_session_id
         if not preserved_session_id:
@@ -148,6 +153,20 @@ class _KnowledgeStoreMixin:
                 sanitized.known_limitations = (
                     f"{sanitized.known_limitations}; {note}".strip("; ")
                 )
+
+        if sanitized.source in {"transcript_analyzer", "workflow_evolver"} and sanitized.environment_scope.strip().lower() in {
+            "",
+            "global",
+            "windows",
+            "linux",
+            "macos",
+            "darwin",
+        }:
+            inferred_scope = infer_workspace_scope(
+                f"{sanitized.title}\n{sanitized.summary}\n{sanitized.content}"
+            )
+            if inferred_scope.startswith("repo:"):
+                sanitized.environment_scope = inferred_scope
 
         sanitized.content_hash = compute_content_hash(sanitized.title, sanitized.content)
         return sanitized
@@ -824,8 +843,10 @@ class _KnowledgeStoreMixin:
         tech_context: str = "",
         limit: int = 5,
         increment_usage: bool = True,
+        workspace_paths: list[str] | None = None,
+        domain: str | None = None,
     ) -> list[KnowledgeItem]:
-        """Retrieve relevant knowledge prioritizing VERIFIED items and keyword match score.
+        """Retrieve relevant knowledge prioritizing VERIFIED items and optional workspace/domain isolation.
 
         Args:
             keywords: Space-separated search terms.
@@ -834,10 +855,13 @@ class _KnowledgeStoreMixin:
             tech_context: Optional technology/version token to boost matching entries.
             limit: Maximum number of records to return.
             increment_usage: Whether to increment usage_count on returned items.
+            workspace_paths: Optional active workspace paths for hard two-tier scope isolation.
+            domain: Optional active domain name for hard domain-tier isolation.
 
         Returns:
             Ranked list of matching KnowledgeItem objects.
         """
+        from engine.causal_learning import is_workspace_compatible
         from engine.models import KnowledgeItem
         allowed_statuses = (
             [
@@ -864,6 +888,7 @@ class _KnowledgeStoreMixin:
             and bool(extracted_terms)
             and all(t in _GENERIC_META_TERMS for t in extracted_terms)
         )
+        enforce_scope = workspace_paths is not None or domain is not None
         tech_token = tech_context.strip().lower()
         scored: list[tuple[tuple[int, float, float, int], KnowledgeItem]] = []
 
@@ -882,6 +907,13 @@ class _KnowledgeStoreMixin:
                 rows = conn.execute(sql, params).fetchall()
                 for row in rows:
                     item = self._row_to_knowledge(row)
+                    if enforce_scope and not is_workspace_compatible(
+                        item.environment_scope,
+                        f"{item.title}\n{item.summary}\n{item.content}",
+                        workspace_paths=workspace_paths,
+                        active_domain=domain,
+                    ):
+                        continue
                     if all_generic_only:
                         header_blob = f"{item.title} {' '.join(item.tags)}".lower()
                         if not any(
@@ -909,6 +941,13 @@ class _KnowledgeStoreMixin:
                 rows = conn.execute(sql, params).fetchall()
                 for row in rows:
                     item = self._row_to_knowledge(row)
+                    if enforce_scope and not is_workspace_compatible(
+                        item.environment_scope,
+                        f"{item.title}\n{item.summary}\n{item.content}",
+                        workspace_paths=workspace_paths,
+                        active_domain=domain,
+                    ):
+                        continue
                     rel_score = 1.0 + 0.35 * item.helpful_count - 0.60 * item.ineffective_count
                     if tech_token and tech_token in " ".join(item.tech_context).lower():
                         rel_score += 2.0
@@ -929,6 +968,81 @@ class _KnowledgeStoreMixin:
                     [(item.item_id,) for item in selected],
                 )
         return selected
+
+    def promote_knowledge_contrastive(
+        self,
+        baseline_id: str,
+        challenger_item: KnowledgeItem,
+        target_status: KnowledgeStatus = KnowledgeStatus.VERIFIED,
+        min_margin: float = 0.03,
+        conversation_id: str = "",
+    ) -> dict[str, Any]:
+        """Run anonymized contrastive evaluation before promoting a challenger knowledge item."""
+        from engine.contrastive_evaluator import evaluate_knowledge_contrastive
+        from engine.models import EvolutionBudgetEntry
+
+        baseline = self.get_knowledge(baseline_id)
+        if baseline is None:
+            raise KeyError(f"Baseline knowledge item {baseline_id!r} not found.")
+        if target_status not in {KnowledgeStatus.VERIFIED, KnowledgeStatus.ACTIVE}:
+            raise ValueError(f"Unsupported contrastive promotion status: {target_status.value}")
+
+        eval_result = evaluate_knowledge_contrastive(
+            baseline=baseline,
+            challenger=challenger_item,
+            min_margin=min_margin,
+        )
+        self.record_contrastive_evaluation(eval_result)
+
+        promoted_item: KnowledgeItem | None = None
+        if eval_result.promote_challenger:
+            candidate_copy = challenger_item.model_copy(
+                update={
+                    "status": target_status,
+                    "last_verified_at": utc_now_iso(),
+                    "verification_evidence": (
+                        f"{challenger_item.verification_evidence}; contrastive={eval_result.evaluation_id}"
+                    ).strip("; "),
+                }
+            )
+            promoted_item = self.upsert_knowledge(
+                candidate_copy,
+                change_description=f"Promoted via anonymized contrastive evaluation {eval_result.evaluation_id}",
+                reason=eval_result.why,
+            )
+            if baseline_id != challenger_item.item_id and baseline.status not in {
+                KnowledgeStatus.SUPERSEDED,
+                KnowledgeStatus.REVOKED,
+                KnowledgeStatus.DEPRECATED,
+            }:
+                baseline.status = KnowledgeStatus.SUPERSEDED
+                self.upsert_knowledge(
+                    baseline,
+                    change_description=f"Superseded by {challenger_item.item_id}",
+                    reason=eval_result.why,
+                )
+
+        self.record_evolution_budget(
+            EvolutionBudgetEntry(
+                budget_id=f"eb-{uuid.uuid4().hex[:10]}",
+                conversation_id=conversation_id,
+                operation_kind="knowledge_promotion",
+                scope=eval_result.scope,
+                rollouts=0,
+                improvement_stages=1,
+                retries=0,
+                llm_calls=0,
+                items_evaluated=2,
+                items_promoted=1 if eval_result.promote_challenger else 0,
+                items_rejected=0 if eval_result.promote_challenger else 1,
+                notes=eval_result.why[:240],
+            )
+        )
+        return {
+            "promoted": eval_result.promote_challenger,
+            "evaluation": eval_result.model_dump(),
+            "promoted_item": promoted_item.model_dump() if promoted_item is not None else None,
+        }
 
     def record_lesson_outcomes(
         self,
